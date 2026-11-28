@@ -116,8 +116,10 @@ public class IncidentService {
             msg.put("CreateTime", isoTimestamp);
             msg.put("StartTime", isoTimestamp);
             msg.put("Description", incident.description() != null ? incident.description() : "Wykryto anomalię sieciową Z-Score");
+            msg.put("Confidence", incident.maxProbability());
             msg.put("Priority", incident.maxProbability() > 85.0 ? "High" : "Medium");
-            msg.put("Category", new String[]{"Attempt.Login"});
+            msg.put("Type", new String[]{"Cyber"});
+            msg.put("Category", new String[]{"Anomaly.Deviation"});
 
             // ANALYZER
             IDMEFObject analyzer = new IDMEFObject();

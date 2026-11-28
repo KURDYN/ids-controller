@@ -8,30 +8,24 @@ import org.pcap4j.packet.UdpPacket;
 import org.springframework.stereotype.Service;
 
 import java.net.Inet4Address;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
-import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 @Service
 public class FeatureExtractor {
 
-    private static final Logger log =
-            LoggerFactory.getLogger(FeatureExtractor.class);
-
     private static final int PCAP_RECEIVER_PORT = 9000;
     private static final int ICMP_ECHO_REQUEST_TYPE = 8;
 
-    private static final int MAX_INCIDENT_SOURCE_IPS = 2048;
+    // Limity dotyczą wyłącznie dodatkowych statystyk atrybucji.
+    private static final int MAX_ENDPOINT_PAIRS = 4096;
+    private static final int MAX_PAIR_PORT_ENTRIES = 65536;
 
     private final Map<String, SensorState> sensorStates =
             new ConcurrentHashMap<>();
@@ -46,9 +40,24 @@ public class FeatureExtractor {
         final Map<String, Set<String>> portVarietyMap = new HashMap<>();
         long windowStartNanos = System.nanoTime();
 
-        final LinkedHashSet<String> sourceIps = new LinkedHashSet<>();
-        String lastTargetIp = null;
-        boolean sourceIpsTruncated = false;
+        final Map<EndpointPair, MutableEndpointStats> endpoints = new HashMap<>();
+        int pairPortEntries;
+        boolean attributionTruncated;
+    }
+
+    public record EndpointPair(String sourceIp, String targetIp) {}
+
+    private static class MutableEndpointStats {
+        long synCount, icmpCount, frameCount, totalBytes, uniqueFlows;
+        final Set<String> destinationPorts = new HashSet<>();
+    }
+
+    public record EndpointStats(EndpointPair pair, long synCount, long icmpCount,
+                                long frameCount, long totalBytes, long uniqueFlows,
+                                Set<String> destinationPorts) {
+        public EndpointStats {
+            destinationPorts = Set.copyOf(destinationPorts);
+        }
     }
 
     public record FeatureWindow(
@@ -60,14 +69,17 @@ public class FeatureExtractor {
             double trafficVolumeBytesPerSecond,
             double durationSeconds,
             int uniqueFlowCount,
-            int portDiversity
+            int portDiversity,
+            List<EndpointStats> endpoints,
+            boolean attributionTruncated
     ) {
+        public FeatureWindow {
+            endpoints = List.copyOf(endpoints);
+        }
         public static FeatureWindow empty() {
-            return new FeatureWindow(0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 0);
+            return new FeatureWindow(0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 0, List.of(), false);
         }
     }
-
-    public record IncidentEndpoints(String targetIp, List<String> sourceIps, boolean sourceIpsTruncated) {}
 
     public void extract(Packet packet, String sensorId) {
         if (packet == null) {
@@ -108,16 +120,35 @@ public class FeatureExtractor {
             state.frameCount++;
             state.totalFrameBytes += packetSize;
 
-            registerIncidentEndpoints(state, srcIp, dstAddress, dstIp);
+            // Statystyki atrybucji i cechy detekcji należą do tego samego okna.
+            boolean validTarget = !isInvalidSourceAddress(dstAddress);
+            MutableEndpointStats stats = validTarget
+                    ? getEndpointStats(state, srcIp, dstIp) : null;
+            if (!validTarget) state.attributionTruncated = true;
+            if (stats != null) {
+                stats.frameCount++;
+                stats.totalBytes += packetSize;
+            }
 
             String flowKey = buildFlowKey(packet, srcIp, dstIp, protocolNumber);
-
-            state.activeFlows.add(flowKey);
+            boolean newFlow = state.activeFlows.add(flowKey);
+            if (newFlow && validTarget) {
+                // SYN+ACK i ICMP Echo Reply wskazują przeciwny kierunek inicjacji.
+                // Dla pozostałych pakietów jest to kierunek pierwszej obserwacji.
+                boolean reverse = false;
+                if (packet.contains(TcpPacket.class)) {
+                    var header = packet.get(TcpPacket.class).getHeader();
+                    reverse = header.getSyn() && header.getAck();
+                } else if (packet.contains(IcmpV4CommonPacket.class)) {
+                    reverse = packet.get(IcmpV4CommonPacket.class).getHeader().getType().value() == 0;
+                }
+                MutableEndpointStats flowStats = reverse
+                        ? getEndpointStats(state, dstIp, srcIp) : stats;
+                if (flowStats != null) flowStats.uniqueFlows++;
+            }
 
             if (packet.contains(TcpPacket.class)) {
                 TcpPacket tcp = packet.get(TcpPacket.class);
-                int srcPort = tcp.getHeader().getSrcPort().valueAsInt();
-
                 int dstPort = tcp.getHeader().getDstPort().valueAsInt();
 
                 boolean syn = tcp.getHeader().getSyn();
@@ -126,6 +157,10 @@ public class FeatureExtractor {
                 if (syn && !ack) {
                     state.synCount++;
                     addDestinationPort(state, srcIp, "TCP", dstPort);
+                    if (stats != null) {
+                        stats.synCount++;
+                        addPairPort(state, stats, "TCP:" + dstPort);
+                    }
                 }
             }
 
@@ -133,12 +168,14 @@ public class FeatureExtractor {
                 UdpPacket udp = packet.get(UdpPacket.class);
                 int dstPort = udp.getHeader().getDstPort().valueAsInt();
                 addDestinationPort(state, srcIp, "UDP", dstPort);
+                if (stats != null) addPairPort(state, stats, "UDP:" + dstPort);
             }
 
             if (packet.contains(IcmpV4CommonPacket.class)) {
                 IcmpV4CommonPacket icmp = packet.get(IcmpV4CommonPacket.class);
                 if (icmp.getHeader().getType().value() == (byte) ICMP_ECHO_REQUEST_TYPE) {
                     state.icmpCount++;
+                    if (stats != null) stats.icmpCount++;
                 }
             }
         }
@@ -206,49 +243,28 @@ public class FeatureExtractor {
         state.portVarietyMap.computeIfAbsent(srcIp, k -> new HashSet<>()).add(portIdentifier);
     }
 
-    private void registerIncidentEndpoints(SensorState state, String srcIp, Inet4Address dstAddress, String dstIp) {
-        if (!state.sourceIps.contains(srcIp)) {
-            if (state.sourceIps.size() >= MAX_INCIDENT_SOURCE_IPS) {
-                Iterator<String> iterator = state.sourceIps.iterator();
-
-                if (iterator.hasNext()) {
-                    iterator.next();
-                    iterator.remove();
-                }
-                state.sourceIpsTruncated = true;
+    private MutableEndpointStats getEndpointStats(SensorState state, String srcIp, String dstIp) {
+        EndpointPair pair = new EndpointPair(srcIp, dstIp);
+        MutableEndpointStats stats = state.endpoints.get(pair);
+        if (stats == null) {
+            if (state.endpoints.size() >= MAX_ENDPOINT_PAIRS) {
+                state.attributionTruncated = true;
+                return null;
             }
-            state.sourceIps.add(srcIp);
+            stats = new MutableEndpointStats();
+            state.endpoints.put(pair, stats);
         }
-
-        if (!dstAddress.isAnyLocalAddress()
-                && !dstAddress.isLoopbackAddress()
-                && !dstAddress.isMulticastAddress()
-                && !dstIp.equals("255.255.255.255")) {
-
-            state.lastTargetIp = dstIp;
-        }
+        return stats;
     }
 
-    public IncidentEndpoints drainIncidentEndpoints(String sensorId) {
-        SensorState state = sensorStates.get(sensorId);
-
-        if (state == null) {
-            return new IncidentEndpoints(null, Collections.emptyList(), false);
+    private void addPairPort(SensorState state, MutableEndpointStats stats, String port) {
+        if (stats.destinationPorts.contains(port)) return;
+        if (state.pairPortEntries >= MAX_PAIR_PORT_ENTRIES) {
+            state.attributionTruncated = true;
+            return;
         }
-
-        synchronized (state) {
-            String targetIp = state.lastTargetIp;
-
-            List<String> sourceIps = new ArrayList<>(state.sourceIps);
-
-            boolean truncated = state.sourceIpsTruncated;
-
-            state.lastTargetIp = null;
-            state.sourceIps.clear();
-            state.sourceIpsTruncated = false;
-
-            return new IncidentEndpoints(targetIp, List.copyOf(sourceIps), truncated);
-        }
+        stats.destinationPorts.add(port);
+        state.pairPortEntries++;
     }
 
     public FeatureWindow drainWindow(String sensorId) {
@@ -277,6 +293,11 @@ public class FeatureExtractor {
 
             int portDiversity = state.portVarietyMap.values().stream().mapToInt(Set::size).sum();
 
+            List<EndpointStats> endpoints = new ArrayList<>(state.endpoints.size());
+            state.endpoints.forEach((pair, stats) -> endpoints.add(new EndpointStats(
+                    pair, stats.synCount, stats.icmpCount, stats.frameCount,
+                    stats.totalBytes, stats.uniqueFlows, stats.destinationPorts)));
+
             FeatureWindow result = new FeatureWindow(
                     state.synCount,
                     state.icmpCount,
@@ -286,7 +307,9 @@ public class FeatureExtractor {
                     trafficVolume,
                     elapsedSeconds,
                     uniqueFlowCount,
-                    portDiversity
+                    portDiversity,
+                    endpoints,
+                    state.attributionTruncated
             );
 
             state.frameCount = 0;
@@ -297,6 +320,9 @@ public class FeatureExtractor {
 
             state.activeFlows.clear();
             state.portVarietyMap.clear();
+            state.endpoints.clear();
+            state.pairPortEntries = 0;
+            state.attributionTruncated = false;
 
             state.windowStartNanos = now;
 

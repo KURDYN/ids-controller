@@ -1,142 +1,117 @@
 package com.ids.ids_controller.model;
 
-import com.ids.ids_controller.service.IncidentService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
+import com.ids.ids_controller.service.EndpointAttributionService;
 import java.io.ByteArrayOutputStream;
-import java.util.Deque;
-import java.util.List;
-import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.time.Instant;
+import java.util.*;
 
 public class SensorContext {
-    private static final Logger log = LoggerFactory.getLogger(IncidentService.class);
-
+    private static final int MAX_ROLLING_SIZE = 2000;
+    private static final int MAX_ATTACK_PACKETS = 5000;
     private final String sensorId;
-    private byte[] pcapGlobalHeader;
-
-    private final Deque<byte[]> rollingPacketBuffer = new ConcurrentLinkedDeque<>();
-    private final int MAX_ROLLING_SIZE = 2000;
-    private final AtomicInteger currentBufferSize = new AtomicInteger(0);
-
-    // Flaga volatile gwarantuje natychmiastową widoczność zmian między wątkami bez blokowania
-    private volatile boolean isAttackOngoing = false;
-
-    // DEDYKOWANY LOCK: Oddziela wątek statystyk od wątku przechwytywania pakietów
     private final Object pcapLock = new Object();
+    private byte[] pcapGlobalHeader;
+    private final Deque<byte[]> rollingPacketBuffer = new ArrayDeque<>();
+    private volatile boolean isAttackOngoing;
     private ByteArrayOutputStream activeIncidentStream;
-
-    // ZABEZPIECZENIE: Ograniczenie liczby pakietów per incydent, by flood nie zabił pamięci RAM
-    private int attackPacketCount = 0;
-    private final int MAX_ATTACK_PACKETS = 5000;
-
+    private int attackPacketCount;
+    private boolean activePcapHasHeader;
     private String currentIncidentId;
-    private volatile double currentMaxProb = 0.0;
+    private Instant startTimestamp;
+    private String description;
+    private double currentMaxProb;
+    private final Set<String> sources = new LinkedHashSet<>();
+    private final Set<String> targets = new LinkedHashSet<>();
+    private boolean attributionIncomplete;
 
-    public SensorContext(String sensorId) {
-        this.sensorId = sensorId;
-    }
+    public record Update(Incident incident, boolean started) {}
+
+    public SensorContext(String sensorId) { this.sensorId = sensorId; }
 
     public void setGlobalHeader(byte[] header) {
         synchronized (pcapLock) {
-            if (this.pcapGlobalHeader == null) {
-                this.pcapGlobalHeader = header.clone();
-            }
+            if (pcapGlobalHeader == null) pcapGlobalHeader = header.clone();
         }
     }
 
     public void registerPacket(byte[] packetWithHeader) {
-        if (isAttackOngoing) {
-            // Synchronizujemy tylko krytyczną sekcję zapisu do strumienia, a nie cały obiekt
-            synchronized (pcapLock) {
-                if (isAttackOngoing && activeIncidentStream != null) {
-                    if (attackPacketCount < MAX_ATTACK_PACKETS) {
-                        try {
-                            activeIncidentStream.write(packetWithHeader);
-                            attackPacketCount++;
-                        } catch (Exception ignored) {}
-                    }
-                    // Powyżej limitu pakiety są bezpiecznie pomijane, zapobiegając GC Freeze
-                } else {
-                    pushToRollingBuffer(packetWithHeader);
-                }
-            }
-        } else {
-            pushToRollingBuffer(packetWithHeader);
-        }
-    }
-
-    private void pushToRollingBuffer(byte[] packet) {
-        rollingPacketBuffer.addLast(packet);
-        if (currentBufferSize.incrementAndGet() > MAX_ROLLING_SIZE) {
-            if (rollingPacketBuffer.pollFirst() != null) {
-                currentBufferSize.decrementAndGet();
+        synchronized (pcapLock) {
+            if (isAttackOngoing) {
+                appendAttackPacket(packetWithHeader);
+            } else {
+                rollingPacketBuffer.addLast(packetWithHeader);
+                if (rollingPacketBuffer.size() > MAX_ROLLING_SIZE) rollingPacketBuffer.removeFirst();
             }
         }
     }
 
-    public Incident startAttackOrUpdate(double probability) {
-        if (probability > currentMaxProb) {
-            currentMaxProb = probability;
-        }
-
-        if (!isAttackOngoing) {
-            synchronized (pcapLock) {
-                if (!isAttackOngoing) {
-                    isAttackOngoing = true;
-                    currentIncidentId = java.util.UUID.randomUUID().toString();
-                    activeIncidentStream = new ByteArrayOutputStream();
-                    attackPacketCount = 0;
-
-                    if (pcapGlobalHeader != null) {
-                        activeIncidentStream.writeBytes(pcapGlobalHeader);
-                    }
-
-                    while (!rollingPacketBuffer.isEmpty()) {
-                        byte[] pkt = rollingPacketBuffer.pollFirst();
-                        if (pkt != null) {
-                            activeIncidentStream.writeBytes(pkt);
-                            currentBufferSize.decrementAndGet();
-                            attackPacketCount++;
-                        }
-                    }
-                }
-            }
-        }
-        return null;
+    private void appendAttackPacket(byte[] packet) {
+        if (attackPacketCount >= MAX_ATTACK_PACKETS) return;
+        activeIncidentStream.writeBytes(packet);
+        attackPacketCount++;
     }
 
-    public Incident endAttack(String targetIp, List<String> sourceIps) {
-        if (isAttackOngoing) {
-            synchronized (pcapLock) {
-                if (isAttackOngoing && activeIncidentStream != null) {
-                    // Pobieramy bezpieczną migawkę bajtów pod dedykowanym lockiem
-                    byte[] pcapData = activeIncidentStream.toByteArray();
-
-                    Incident incident = new Incident(
-                            currentIncidentId,
-                            sensorId,
-                            targetIp,
-                            sourceIps != null ? sourceIps : List.of(),
-                            java.time.Instant.now(),
-                            "Wykryto anomalię w segmencie: " + sensorId,
-                            currentMaxProb,
-                            pcapData,
-                            ""
-                    );
-
-                    // Resetowanie stanu powiązanego z pcap
-                    isAttackOngoing = false;
-                    activeIncidentStream = null;
-                    attackPacketCount = 0;
-                    currentMaxProb = 0.0;
-
-                    return incident;
-                }
+    public Update startAttackOrUpdate(double probability, String description,
+                                      EndpointAttributionService.Result attribution) {
+        synchronized (pcapLock) {
+            boolean started = !isAttackOngoing;
+            if (started) {
+                currentIncidentId = UUID.randomUUID().toString();
+                startTimestamp = Instant.now(); // czas pierwszej detekcji, nie końca ataku
+                this.description = description;
+                currentMaxProb = probability;
+                sources.clear();
+                targets.clear();
+                attributionIncomplete = false;
+                activeIncidentStream = new ByteArrayOutputStream();
+                attackPacketCount = 0;
+                activePcapHasHeader = pcapGlobalHeader != null;
+                if (activePcapHasHeader) activeIncidentStream.writeBytes(pcapGlobalHeader);
+                while (!rollingPacketBuffer.isEmpty()) appendAttackPacket(rollingPacketBuffer.removeFirst());
+                isAttackOngoing = true;
             }
+            currentMaxProb = Math.max(currentMaxProb, probability);
+            attributionIncomplete |= attribution.incomplete();
+            addEndpoints(sources, attribution.sourceIps());
+            addEndpoints(targets, attribution.targetIps());
+            return new Update(snapshot(null, null), started);
         }
-        return null;
+    }
+
+    private void addEndpoints(Set<String> destination, List<String> candidates) {
+        for (String ip : candidates) {
+            if (destination.contains(ip)) continue;
+            if (destination.size() >= EndpointAttributionService.MAX_ENDPOINTS) {
+                attributionIncomplete = true;
+                continue;
+            }
+            destination.add(ip);
+        }
+    }
+
+    private Incident snapshot(Instant end, byte[] pcap) {
+        return new Incident(currentIncidentId, sensorId, List.copyOf(targets), List.copyOf(sources),
+                startTimestamp, end, description, currentMaxProb, pcap, null, attributionIncomplete);
+    }
+
+    public Incident endAttack() {
+        synchronized (pcapLock) {
+            if (!isAttackOngoing) return null;
+            byte[] pcap = activePcapHasHeader ? activeIncidentStream.toByteArray() : null;
+            Incident completed = snapshot(Instant.now(), pcap);
+            isAttackOngoing = false;
+            activeIncidentStream = null;
+            activePcapHasHeader = false;
+            attackPacketCount = 0;
+            currentMaxProb = 0;
+            currentIncidentId = null;
+            startTimestamp = null;
+            description = null;
+            sources.clear();
+            targets.clear();
+            attributionIncomplete = false;
+            return completed;
+        }
     }
 
     public boolean isAttackOngoing() { return isAttackOngoing; }

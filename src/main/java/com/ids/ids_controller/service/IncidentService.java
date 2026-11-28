@@ -5,7 +5,6 @@ import com.ids.ids_controller.model.SensorContext;
 import com.ids.ids_controller.model.SensorMetadata;
 import com.ids.ids_controller.model.TargetMetadata;
 import com.ids.ids_controller.model.SiemTargetMetadata;
-import org.idmefv2.IDMEFException;
 import org.idmefv2.IDMEFValidator;
 import org.idmefv2.IDMEFObject;
 import org.slf4j.Logger;
@@ -14,12 +13,14 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -31,14 +32,11 @@ public class IncidentService {
     private final Map<String, Incident> incidentRepository = new ConcurrentHashMap<>();
 
     private final AssetMetadataService assetMetadataService;
-    private final FeatureExtractor featureExtractor;
 
     private final IDMEFValidator idmefValidator = new IDMEFValidator();
 
-    public IncidentService(AssetMetadataService assetMetadataService,
-                           FeatureExtractor featureExtractor) {
+    public IncidentService(AssetMetadataService assetMetadataService) {
         this.assetMetadataService = assetMetadataService;
-        this.featureExtractor = featureExtractor;
     }
 
     private SensorContext getOrCreateContext(String sensorId) {
@@ -53,59 +51,47 @@ public class IncidentService {
         getOrCreateContext(sensorId).registerPacket(packetWithHeader);
     }
 
-    public void handleAttackDetection(String sensorId, double probability, String description) {
-        getOrCreateContext(sensorId).startAttackOrUpdate(probability);
+    public void handleAttackDetection(String sensorId, double probability, String description,
+                                      EndpointAttributionService.Result attribution) {
+        // Wywoływane przez pojedynczy strumień StatisticsAggregator.
+        SensorContext.Update update = getOrCreateContext(sensorId)
+                .startAttackOrUpdate(probability, description, attribution);
+        Incident incident = update.incident();
+        if (update.started()) {
+            // Walidacja raz, na początku incydentu; wysyłka HTTP pozostaje asynchroniczna.
+            String json = buildAndValidateIdmef(incident, attribution.feature());
+            Incident initial = incident.withIdmefJson(json);
+            incidentRepository.put(initial.id(), initial);
+            if (json != null) broadcastAlertToSiems(json, initial.id());
+            log.info("Rozpoczęto incydent {} sensora {}: Source={}, Target={}, cecha={}, niepełna atrybucja={}",
+                    initial.id(), sensorId, initial.sourceIps(), initial.targetIps(),
+                    attribution.feature(), initial.attributionIncomplete());
+        } else {
+            // Lokalna aktualizacja; zachowujemy dokładnie pierwotny komunikat IDMEF.
+            updateRepository(incident);
+        }
+        // Rejestruj także cele wykryte po wysłaniu pierwszego alertu.
+        for (String targetIp : incident.targetIps()) {
+            assetMetadataService.registerTargetIfAbsent(targetIp);
+        }
     }
 
     public void endAttack(String sensorId) {
         SensorContext context = sensorContexts.get(sensorId);
-        if (context != null) {
-            FeatureExtractor.IncidentEndpoints endpoints =
-                    featureExtractor.drainIncidentEndpoints(sensorId);
-
-            String targetIp = endpoints.targetIp();
-            List<String> sourceIps = endpoints.sourceIps();
-
-            if (endpoints.sourceIpsTruncated()) {
-                log.warn(
-                        "Przekroczono limit zapisywanych adresów źródłowych dla sensora {}. "
-                                + "Lista incydentu zawiera tylko ostatnie {} adresów.",
-                        sensorId,
-                        sourceIps.size()
-                );
-            }
-
-            Incident completedIncident = context.endAttack(targetIp, sourceIps);
-            if (completedIncident != null) {
-                CompletableFuture.runAsync(() -> {
-                    try {
-                        String idmefJson = buildAndValidateIdmef(completedIncident);
-
-                        Incident finalIncident = new Incident(
-                                completedIncident.id(),
-                                completedIncident.sensorId(),
-                                completedIncident.targetIp(),
-                                completedIncident.sourceIps(),
-                                completedIncident.timestamp(),
-                                completedIncident.description(),
-                                completedIncident.maxProbability(),
-                                completedIncident.pcapData(),
-                                idmefJson
-                        );
-
-                        incidentRepository.put(finalIncident.id(), finalIncident);
-
-                        // Broadcast do wszystkich skonfigurowanych odbiorców SIEM
-                        broadcastAlertToSiems(idmefJson, finalIncident.id());
-                    } catch (Exception e) {
-                        log.error("Błąd podczas asynchronicznego przetwarzania końca ataku dla sensora {}: {}", sensorId, e.getMessage());
-                    }
-                });
-            }
+        if (context == null) return;
+        Incident completed = context.endAttack();
+        if (completed != null) {
+            updateRepository(completed);
+            log.info("Zakończono incydent {} sensora {}", completed.id(), sensorId);
         }
     }
 
-    private String buildAndValidateIdmef(Incident incident) {
+    private void updateRepository(Incident incident) {
+        incidentRepository.compute(incident.id(), (id, previous) ->
+                incident.withIdmefJson(previous == null ? null : previous.idmefJson()));
+    }
+
+    private String buildAndValidateIdmef(Incident incident, EndpointAttributionService.Feature feature) {
         try {
             IDMEFObject msg = new IDMEFObject();
             msg.put("Version", "2.0.3");
@@ -115,7 +101,9 @@ public class IncidentService {
                     .format(incident.timestamp().atOffset(ZoneOffset.UTC));
             msg.put("CreateTime", isoTimestamp);
             msg.put("StartTime", isoTimestamp);
-            msg.put("Description", incident.description() != null ? incident.description() : "Wykryto anomalię sieciową Z-Score");
+            String description = incident.description() != null ? incident.description() : "Wykryto anomalię sieciową Z-Score";
+            msg.put("Description", description + ". Source/Target: heurystyczna atrybucja z pierwszego anomalnego okna; dominująca cecha: " + feature
+                    + (incident.attributionIncomplete() ? " (niepełna)." : "."));
             msg.put("Confidence", incident.maxProbability());
             msg.put("Priority", incident.maxProbability() > 85.0 ? "High" : "Medium");
             msg.put("Type", new String[]{"Cyber"});
@@ -146,22 +134,21 @@ public class IncidentService {
             sensorList.add(sensor);
             msg.put("Sensor", sensorList);
 
-            // TARGET
-            String targetIp = incident.getTargetIp() != null ? incident.getTargetIp() : incident.getSensorId();
-            assetMetadataService.registerTargetIfAbsent(targetIp);
-            TargetMetadata targetMeta = assetMetadataService.getTargetMetadata(targetIp);
-
-            IDMEFObject target = new IDMEFObject();
-            target.put("IP", targetIp);
-            if (targetMeta != null) {
-                if (targetMeta.getName() != null && !targetMeta.getName().equals("null")) target.put("Name", targetMeta.getName());
-                if (targetMeta.getHostname() != null && !targetMeta.getHostname().equals("null")) target.put("Hostname", targetMeta.getHostname());
-                if (targetMeta.getLocation() != null && !targetMeta.getLocation().equals("null")) target.put("Location", targetMeta.getLocation());
-            }
-
+            // TARGET - nie podstawiamy adresu sondy, jeśli cel jest nieznany.
             List<IDMEFObject> targetList = new ArrayList<>();
-            targetList.add(target);
-            msg.put("Target", targetList);
+            for (String targetIp : incident.targetIps()) {
+                assetMetadataService.registerTargetIfAbsent(targetIp);
+                TargetMetadata targetMeta = assetMetadataService.getTargetMetadata(targetIp);
+                IDMEFObject target = new IDMEFObject();
+                target.put("IP", targetIp);
+                if (targetMeta != null) {
+                    if (targetMeta.getName() != null && !targetMeta.getName().equals("null")) target.put("Name", targetMeta.getName());
+                    if (targetMeta.getHostname() != null && !targetMeta.getHostname().equals("null")) target.put("Hostname", targetMeta.getHostname());
+                    if (targetMeta.getLocation() != null && !targetMeta.getLocation().equals("null")) target.put("Location", targetMeta.getLocation());
+                }
+                targetList.add(target);
+            }
+            if (!targetList.isEmpty()) msg.put("Target", targetList);
 
             // SOURCE
             List<String> sources = incident.getSourceIps();
@@ -177,13 +164,11 @@ public class IncidentService {
 
             idmefValidator.validate(msg);
 
-            return new String(msg.serialize());
-        } catch (IDMEFException e) {
-            log.error("Błąd walidacji schematu IDMEFv2 dla incydentu {}: {}", incident.id(), e.getMessage());
-            return "{\"error\": \"Invalid IDMEFv2 structure\"}";
+            return new String(msg.serialize(), StandardCharsets.UTF_8);
         } catch (Exception e) {
-            log.error("Błąd podczas serializacji wiadomości IDMEFv2: {}", e.getMessage());
-            return "{}";
+            log.error("Nie wygenerowano poprawnego IDMEFv2 dla incydentu {}. Alert nie zostanie wysłany.",
+                    incident.id(), e);
+            return null;
         }
     }
 
@@ -201,22 +186,22 @@ public class IncidentService {
         }
 
         Flux.fromIterable(targets)
-                .flatMap(target -> {
-                    String url = String.format("http://%s:%d", target.getHost(), target.getPort());
+                .flatMap(target -> Mono.defer(() -> {
+                            String url = String.format("http://%s:%d", target.getHost(), target.getPort());
 
-                    // Tworzenie klienta w locie dla danego adresu URI
-                    return WebClient.create(url)
-                            .post()
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .bodyValue(jsonPayload)
-                            .retrieve()
-                            .toBodilessEntity()
-                            .doOnSuccess(response -> log.info("Alert IDMEFv2 [{}] pomyślnie wysłany do SIEM: {} ({})", incidentId, target.getName(), url))
-                            .doOnError(error -> log.error("Błąd wysyłania alertu IDMEFv2 [{}] do SIEM: {} ({}): {}", incidentId, target.getName(), url, error.getMessage()))
-                            .onErrorComplete();
-                })
+                            // Tworzenie klienta w locie dla danego adresu URI
+                            return WebClient.create(url)
+                                    .post()
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .bodyValue(jsonPayload)
+                                    .retrieve()
+                                    .toBodilessEntity()
+                                    .timeout(Duration.ofSeconds(10))
+                                    .doOnSuccess(response -> log.info("Alert IDMEFv2 [{}] pomyślnie wysłany do SIEM: {} ({})", incidentId, target.getName(), url));
+                        }).doOnError(error -> log.error("Błąd wysyłania alertu IDMEFv2 [{}] do SIEM {}: {}", incidentId, target.getName(), error.getMessage()))
+                        .onErrorComplete())
                 .subscribeOn(Schedulers.boundedElastic())
-                .subscribe();
+                .subscribe(ignored -> {}, error -> log.error("Błąd broadcastu IDMEFv2 {}", incidentId, error));
     }
 
     public Collection<Incident> getIncidentsBySensor(String sensorId) {

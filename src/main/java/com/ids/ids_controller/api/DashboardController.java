@@ -65,6 +65,7 @@ public class DashboardController {
     @ResponseBody
     public Mono<ResponseEntity<byte[]>> downloadPcap(@PathVariable String id) {
         return Mono.justOrEmpty(incidentService.getIncident(id))
+                .filter(Incident::isPcapAvailable)
                 .map(incident -> ResponseEntity.ok()
                         .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"incident_" + id.substring(0,8) + ".pcap\"")
                         .body(incident.pcapData()))
@@ -83,6 +84,7 @@ public class DashboardController {
     @ResponseBody
     public Mono<ResponseEntity<String>> downloadIdmefJson(@PathVariable String id) {
         return Mono.justOrEmpty(incidentService.getIncident(id))
+                .filter(Incident::isAlertAvailable)
                 .map(incident -> ResponseEntity.ok()
                         .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"idmef_" + id.substring(0, Math.min(id.length(), 8)) + ".json\"")
                         .body(incident.idmefJson()))

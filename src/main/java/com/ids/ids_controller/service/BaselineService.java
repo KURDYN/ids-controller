@@ -60,17 +60,7 @@ public class BaselineService {
     // oknach bez detekcji. Wykrycie ataku usuwa wszystkie oczekujące próbki sensora.
     public synchronized void recordWindow(String sensorId, Features raw, Features z,
                                           boolean hasFrames, double probability, boolean attackDetected) {
-        Deque<Observation> queue = pending.computeIfAbsent(sensorId, id -> new ArrayDeque<>());
-        if (attackDetected || !raw.finite() || !z.finite() || !Double.isFinite(probability)) {
-            int discarded = queue.size();
-            queue.clear();
-            if (attackDetected) log.debug("Baseline zamrożony dla {}; odrzucono {} oczekujących okien", sensorId, discarded);
-        } else {
-            queue.addLast(new Observation(raw, hasFrames));
-            if (queue.size() > LEARNING_DELAY_WINDOWS) {
-                commit(sensorId, queue.removeFirst());
-            }
-        }
+        learnWindow(sensorId, raw, z, hasFrames, probability, attackDetected);
         if (!z.finite() || !Double.isFinite(probability)) return;
         Deque<HistoryPoint> points = history.computeIfAbsent(sensorId, id -> new ArrayDeque<>());
         synchronized (points) {
@@ -78,6 +68,64 @@ public class BaselineService {
             points.addLast(new HistoryPoint(Instant.now().toEpochMilli(), probability, z));
         }
     }
+
+    public record LearningOutcome(boolean committed, int discarded, int pendingCount) {}
+
+    public synchronized LearningOutcome learnWindow(String sensorId, Features raw, Features z,
+                                                    boolean hasFrames, double probability, boolean attackDetected) {
+        Deque<Observation> queue = pending.computeIfAbsent(sensorId, id -> new ArrayDeque<>());
+        if (attackDetected || !raw.finite() || !z.finite() || !Double.isFinite(probability)) {
+            int discarded = queue.size();
+            queue.clear();
+            return new LearningOutcome(false, discarded, 0);
+        }
+        queue.addLast(new Observation(raw, hasFrames));
+        boolean committed = queue.size() > LEARNING_DELAY_WINDOWS;
+        if (committed) commit(sensorId, queue.removeFirst());
+        return new LearningOutcome(committed, 0, queue.size());
+    }
+
+    // Wyłącznie dla jawnie wydzielonego, referencyjnego zbioru uczącego benign.
+    public synchronized void trainBenignWindow(String sensorId, Features raw, boolean hasFrames) {
+        if (!raw.finite()) throw new IllegalArgumentException("Nieprawidłowe cechy");
+        commit(sensorId, new Observation(raw, hasFrames));
+    }
+
+    public static final List<String> FEATURES = List.of("SYNS_PER_SEC", "ICMPS_PER_SEC",
+            "AVG_PACKET_SIZE", "TRAFFIC_VOLUME_BYTES_PER_SEC", "ACTIVE_FLOWS", "GLOBAL_PORT_DIVERSITY");
+
+    public record ProfileEntry(long count, double mean, double m2) {}
+
+    public synchronized Map<String, ProfileEntry> snapshotProfile() {
+        Map<String, ProfileEntry> result = new TreeMap<>();
+        currentStats.forEach((key, stat) -> result.put(key,
+                new ProfileEntry(stat.getCount(), stat.getMean(), stat.getM2())));
+        return result;
+    }
+
+    public synchronized void replaceProfile(Map<String, ProfileEntry> profile) {
+        Objects.requireNonNull(profile, "Brak profilu");
+        Map<String, BaselineStats> validated = new HashMap<>();
+        profile.forEach((key, v) -> {
+            int sep = key == null ? -1 : key.lastIndexOf(':');
+            if (sep <= 0 || !FEATURES.contains(key.substring(sep + 1)) || v == null
+                    || v.count() < 0 || v.count() == Long.MAX_VALUE || !Double.isFinite(v.mean()) || v.mean() < 0
+                    || !Double.isFinite(v.m2()) || v.m2() < 0 || (v.count() < 2 && v.m2() != 0)
+                    || (v.count() == 0 && v.mean() != 0)) {
+                throw new IllegalArgumentException("Nieprawidłowy wpis profilu: " + key);
+            }
+            BaselineStats stats = new BaselineStats();
+            stats.setFromDTO(v.count(), v.mean(), v.m2());
+            validated.put(key, stats);
+        });
+        currentStats.clear();
+        currentStats.putAll(validated);
+        pending.clear();
+        history.clear();
+    }
+
+    public static int minimumObservations() { return MIN_OBSERVATIONS; }
+    public static double stdDevFloor(String feature) { return minStdDev(feature); }
 
     public synchronized void discardPending(String sensorId) {
         Deque<Observation> queue = pending.get(sensorId);

@@ -271,6 +271,8 @@ public class FeatureExtractor {
         SensorState state = sensorStates.get(sensorId);
 
         if (state == null) {
+            // Rozpocznij pomiar również w segmencie bez pakietów.
+            // Pierwsza migawka nie ma jeszcze wiarygodnego czasu trwania.
             sensorStates.computeIfAbsent(sensorId, k -> new SensorState());
             return FeatureWindow.empty();
         }
@@ -283,51 +285,66 @@ public class FeatureExtractor {
                 elapsedSeconds = 0.000000001;
             }
 
-            long frameCount = state.frameCount;
-            long totalFrameBytes = state.totalFrameBytes;
-
-            double averageFrameSize = frameCount == 0 ? 0.0 : (double) totalFrameBytes / frameCount;
-
-            double trafficVolume = totalFrameBytes / elapsedSeconds;
-
-            int uniqueFlowCount = state.activeFlows.size();
-
-            int portDiversity = state.portVarietyMap.values().stream().mapToInt(Set::size).sum();
-
-            List<EndpointStats> endpoints = new ArrayList<>(state.endpoints.size());
-            state.endpoints.forEach((pair, stats) -> endpoints.add(new EndpointStats(
-                    pair, stats.synCount, stats.icmpCount, stats.frameCount,
-                    stats.totalBytes, stats.uniqueFlows, stats.destinationPorts)));
-
-            FeatureWindow result = new FeatureWindow(
-                    state.synCount,
-                    state.icmpCount,
-                    frameCount,
-                    totalFrameBytes,
-                    averageFrameSize,
-                    trafficVolume,
-                    elapsedSeconds,
-                    uniqueFlowCount,
-                    portDiversity,
-                    endpoints,
-                    state.attributionTruncated
-            );
-
-            state.frameCount = 0;
-            state.totalFrameBytes = 0;
-
-            state.synCount = 0;
-            state.icmpCount = 0;
-
-            state.activeFlows.clear();
-            state.portVarietyMap.clear();
-            state.endpoints.clear();
-            state.pairPortEntries = 0;
-            state.attributionTruncated = false;
-
-            state.windowStartNanos = now;
-
-            return result;
+            return drain(state, now, elapsedSeconds);
         }
+    }
+
+    // Osobna instancja ekstraktora w laboratorium: czas pochodzi z PCAP.
+    public FeatureWindow drainFixedWindow(String sensorId, double durationSeconds) {
+        if (!Double.isFinite(durationSeconds) || durationSeconds <= 0) {
+            throw new IllegalArgumentException("Nieprawidłowy czas okna");
+        }
+        SensorState state = sensorStates.computeIfAbsent(sensorId, k -> new SensorState());
+        synchronized (state) {
+            return drain(state, System.nanoTime(), durationSeconds);
+        }
+    }
+
+    private FeatureWindow drain(SensorState state, long now, double elapsedSeconds) {
+        long frameCount = state.frameCount;
+        long totalFrameBytes = state.totalFrameBytes;
+
+        double averageFrameSize = frameCount == 0 ? 0.0 : (double) totalFrameBytes / frameCount;
+
+        double trafficVolume = totalFrameBytes / elapsedSeconds;
+
+        int uniqueFlowCount = state.activeFlows.size();
+
+        int portDiversity = state.portVarietyMap.values().stream().mapToInt(Set::size).sum();
+
+        List<EndpointStats> endpoints = new ArrayList<>(state.endpoints.size());
+        state.endpoints.forEach((pair, stats) -> endpoints.add(new EndpointStats(
+                pair, stats.synCount, stats.icmpCount, stats.frameCount,
+                stats.totalBytes, stats.uniqueFlows, stats.destinationPorts)));
+
+        FeatureWindow result = new FeatureWindow(
+                state.synCount,
+                state.icmpCount,
+                frameCount,
+                totalFrameBytes,
+                averageFrameSize,
+                trafficVolume,
+                elapsedSeconds,
+                uniqueFlowCount,
+                portDiversity,
+                endpoints,
+                state.attributionTruncated
+        );
+
+        state.frameCount = 0;
+        state.totalFrameBytes = 0;
+
+        state.synCount = 0;
+        state.icmpCount = 0;
+
+        state.activeFlows.clear();
+        state.portVarietyMap.clear();
+        state.endpoints.clear();
+        state.pairPortEntries = 0;
+        state.attributionTruncated = false;
+
+        state.windowStartNanos = now;
+
+        return result;
     }
 }

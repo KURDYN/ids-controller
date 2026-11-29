@@ -67,30 +67,17 @@ public class StatisticsAggregator {
     private void logSnapshot(FeatureExtractor.FeatureWindow s, String sensorId) {
         double duration = s.durationSeconds();
         if (!Double.isFinite(duration) || duration <= 0.0) return;
-        String prefix = sensorId + ":";
         boolean hasFrames = s.frameCount() > 0;
-        var raw = new BaselineService.Features(s.synCount() / duration, s.icmpCount() / duration,
-                s.averageFrameSizeBytes(), s.trafficVolumeBytesPerSecond(), s.uniqueFlowCount(), s.portDiversity());
-        BaselineService.Features z;
-        double probability;
-        double baselineMeanSize;
-        boolean attackDetected;
-        // Import profilu nie może nastąpić pomiędzy oceną okna i jego zatwierdzeniem.
-        // Nie wykonujemy tu obsługi incydentu ani żadnych operacji I/O IDMEF.
+        WindowAnalysis.Decision decision;
         synchronized (baselineService) {
-            z = new BaselineService.Features(
-                    baselineService.calculateZScore(prefix + "SYNS_PER_SEC", raw.syn()),
-                    baselineService.calculateZScore(prefix + "ICMPS_PER_SEC", raw.icmp()),
-                    hasFrames ? baselineService.calculateZScore(prefix + "AVG_PACKET_SIZE", raw.avgSize()) : 0.0,
-                    baselineService.calculateZScore(prefix + "TRAFFIC_VOLUME_BYTES_PER_SEC", raw.volume()),
-                    baselineService.calculateZScore(prefix + "ACTIVE_FLOWS", raw.flows()),
-                    baselineService.calculateZScore(prefix + "GLOBAL_PORT_DIVERSITY", raw.ports()));
-            probability = fuzzyService.analyze(z.syn(), z.icmp(), z.avgSize(), z.volume(), z.flows(), z.ports());
-            var sizeStats = baselineService.getCurrentProfile().get(prefix + "AVG_PACKET_SIZE");
-            baselineMeanSize = sizeStats == null ? Double.NaN : sizeStats.getMean();
-            attackDetected = probability > attackThreshold;
-            baselineService.recordWindow(sensorId, raw, z, hasFrames, probability, attackDetected);
+            decision = WindowAnalysis.evaluate(s, sensorId, baselineService, fuzzyService, attackThreshold);
+            baselineService.recordWindow(sensorId, decision.raw(), decision.z(), hasFrames,
+                    decision.score(), decision.attack());
         }
+        var raw = decision.raw();
+        var z = decision.z();
+        double probability = decision.score();
+        boolean attackDetected = decision.attack();
         if (!Double.isFinite(probability)) {
             log.warn("Nieprawidłowy wynik FIDS dla sensora {}; odrzucono oczekujące uczenie", sensorId);
             return;
@@ -107,8 +94,7 @@ public class StatisticsAggregator {
         log.info("Prawdopodobieństwo anomalii: {}%", String.format("%.2f", probability));
         if (attackDetected) {
             log.error("!!! WYKRYTO POWAŻNĄ ANOMALIĘ W SEGMENCIE: [{}] !!!", sensorId);
-            var attribution = endpointAttributionService.analyze(s, z.syn(), z.icmp(), z.avgSize(),
-                    z.volume(), z.flows(), z.ports(), baselineMeanSize);
+            var attribution = WindowAnalysis.attribute(s, decision, endpointAttributionService);
             incidentService.handleAttackDetection(sensorId, probability,
                     "Wykryto anomalię w segmencie: " + sensorId, attribution);
         } else {

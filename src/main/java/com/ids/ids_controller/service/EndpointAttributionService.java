@@ -13,10 +13,14 @@ public class EndpointAttributionService {
     public enum Feature { SYN, ICMP, PORTS, FLOWS, VOLUME, SIZE, UNKNOWN }
 
     public record Result(List<String> sourceIps, List<String> targetIps,
-                         Feature feature, boolean incomplete) {
+                         Feature feature, boolean incomplete, List<FeatureExtractor.EndpointPair> pairs) {
+        public Result(List<String> sourceIps, List<String> targetIps, Feature feature, boolean incomplete) {
+            this(sourceIps, targetIps, feature, incomplete, List.of());
+        }
         public Result {
             sourceIps = List.copyOf(sourceIps);
             targetIps = List.copyOf(targetIps);
+            pairs = List.copyOf(pairs);
         }
     }
 
@@ -88,6 +92,7 @@ public class EndpointAttributionService {
         Set<String> sources = new LinkedHashSet<>();
         Set<String> targets = new LinkedHashSet<>();
         boolean incomplete = window.attributionTruncated();
+        List<FeatureExtractor.EndpointPair> pairs = new ArrayList<>();
         for (var pair : ranked) {
             // Zachowaj pary odpowiadające za 90% obserwowanego wkładu oraz
             // wszystkie nadal istotne pary (co najmniej 5% wkładu lidera).
@@ -102,7 +107,8 @@ public class EndpointAttributionService {
             sources.add(src);
             targets.add(dst);
             selected += pair.score();
+            pairs.add(pair.pair());
         }
-        return new Result(List.copyOf(sources), List.copyOf(targets), feature, incomplete);
+        return new Result(List.copyOf(sources), List.copyOf(targets), feature, incomplete, pairs);
     }
 }

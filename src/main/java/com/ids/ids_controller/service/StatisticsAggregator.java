@@ -56,6 +56,7 @@ public class StatisticsAggregator {
                         try {
                             logSnapshot(featureExtractor.drainWindow(sensorId), sensorId);
                         } catch (Exception e) {
+                            baselineService.discardPending(sensorId);
                             log.error("Błąd analizy okna sensora {}", sensorId, e);
                         }
                     }
@@ -64,53 +65,54 @@ public class StatisticsAggregator {
     }
 
     private void logSnapshot(FeatureExtractor.FeatureWindow s, String sensorId) {
+        double duration = s.durationSeconds();
+        if (!Double.isFinite(duration) || duration <= 0.0) return;
         String prefix = sensorId + ":";
-        double zSyn = baselineService.calculateZScore(prefix + "SYNS_PER_SEC", s.synCount());
-        double zIcmp = baselineService.calculateZScore(prefix + "ICMPS_PER_SEC", s.icmpCount());
-        double zAvgSize = baselineService.calculateZScore(prefix + "AVG_PACKET_SIZE", s.averageFrameSizeBytes());
-        double zTrafficVolume = baselineService.calculateZScore(prefix + "TRAFFIC_VOLUME_BYTES_PER_SEC", s.trafficVolumeBytesPerSecond());
-        double zFlows = baselineService.calculateZScore(prefix + "ACTIVE_FLOWS", s.uniqueFlowCount());
-        double zPortVar = baselineService.calculateZScore(prefix + "GLOBAL_PORT_DIVERSITY", s.portDiversity());
-
-        log.info("--- NETWORK SNAPSHOT - SENSOR: [{}] ---", sensorId);
-        log.info("Liczników SYN:   {} pkt/s,     Z: {}", s.synCount(), zSyn);
-        log.info("Liczników ICMP:  {} pkt/s,     Z: {}", s.icmpCount(), zIcmp);
-        log.info("Śr. rozm. pkt:   {} bytes,     Z: {}", String.format("%.2f", s.averageFrameSizeBytes()), zAvgSize);
-        log.info("Wolumen ruchu:   {} B/s,       Z: {}", String.format("%.2f", s.trafficVolumeBytesPerSecond()), zTrafficVolume);
-        log.info("Aktywne Flowy:   {},           Z: {}", s.uniqueFlowCount(), zFlows);
-        log.info("Ilość unikalnych portów:   {}, Z: {}", s.portDiversity(), zPortVar);
-        log.info("------------------------------------");
-
-        double probability = fuzzyService.analyze(zSyn, zIcmp, zAvgSize, zTrafficVolume, zFlows, zPortVar);
-        sensorMetricsMap.put(sensorId, new SensorMetrics(probability, zSyn, zIcmp, zAvgSize,
-                zTrafficVolume, zFlows, zPortVar));
-        log.info("--- ANALIZA ZAGROŻEŃ - SENSOR: [{}] ---", sensorId);
+        boolean hasFrames = s.frameCount() > 0;
+        var raw = new BaselineService.Features(s.synCount() / duration, s.icmpCount() / duration,
+                s.averageFrameSizeBytes(), s.trafficVolumeBytesPerSecond(), s.uniqueFlowCount(), s.portDiversity());
+        BaselineService.Features z;
+        double probability;
+        double baselineMeanSize;
+        boolean attackDetected;
+        // Import profilu nie może nastąpić pomiędzy oceną okna i jego zatwierdzeniem.
+        // Nie wykonujemy tu obsługi incydentu ani żadnych operacji I/O IDMEF.
+        synchronized (baselineService) {
+            z = new BaselineService.Features(
+                    baselineService.calculateZScore(prefix + "SYNS_PER_SEC", raw.syn()),
+                    baselineService.calculateZScore(prefix + "ICMPS_PER_SEC", raw.icmp()),
+                    hasFrames ? baselineService.calculateZScore(prefix + "AVG_PACKET_SIZE", raw.avgSize()) : 0.0,
+                    baselineService.calculateZScore(prefix + "TRAFFIC_VOLUME_BYTES_PER_SEC", raw.volume()),
+                    baselineService.calculateZScore(prefix + "ACTIVE_FLOWS", raw.flows()),
+                    baselineService.calculateZScore(prefix + "GLOBAL_PORT_DIVERSITY", raw.ports()));
+            probability = fuzzyService.analyze(z.syn(), z.icmp(), z.avgSize(), z.volume(), z.flows(), z.ports());
+            var sizeStats = baselineService.getCurrentProfile().get(prefix + "AVG_PACKET_SIZE");
+            baselineMeanSize = sizeStats == null ? Double.NaN : sizeStats.getMean();
+            attackDetected = probability > attackThreshold;
+            baselineService.recordWindow(sensorId, raw, z, hasFrames, probability, attackDetected);
+        }
+        if (!Double.isFinite(probability)) {
+            log.warn("Nieprawidłowy wynik FIDS dla sensora {}; odrzucono oczekujące uczenie", sensorId);
+            return;
+        }
+        sensorMetricsMap.put(sensorId, new SensorMetrics(probability, z.syn(), z.icmp(), z.avgSize(),
+                z.volume(), z.flows(), z.ports()));
+        log.info("--- NETWORK SNAPSHOT - SENSOR: [{}], czas okna: {} s ---", sensorId, String.format("%.3f", duration));
+        log.info("Liczników SYN:   {} pkt/s ({} w oknie), Z: {}", String.format("%.2f", raw.syn()), s.synCount(), z.syn());
+        log.info("Liczników ICMP:  {} pkt/s ({} w oknie), Z: {}", String.format("%.2f", raw.icmp()), s.icmpCount(), z.icmp());
+        log.info("Śr. rozm. pkt:   {} bytes, Z: {}", hasFrames ? String.format("%.2f", raw.avgSize()) : "N/A", z.avgSize());
+        log.info("Wolumen ruchu:   {} B/s, Z: {}", String.format("%.2f", raw.volume()), z.volume());
+        log.info("Aktywne Flowy:   {}, Z: {}", s.uniqueFlowCount(), z.flows());
+        log.info("Ilość unikalnych portów: {}, Z: {}", s.portDiversity(), z.ports());
         log.info("Prawdopodobieństwo anomalii: {}%", String.format("%.2f", probability));
-        double currentThreshold = attackThreshold;
-        boolean attackDetected = probability > currentThreshold;
-
-        try {
-            if (attackDetected) {
-                log.error("!!! WYKRYTO POWAŻNĄ ANOMALIĘ W SEGMENCIE: [{}] !!!", sensorId);
-                BaselineService.BaselineStats sizeStats = baselineService.getCurrentProfile()
-                        .get(prefix + "AVG_PACKET_SIZE");
-                double baselineMeanSize = sizeStats == null ? Double.NaN : sizeStats.getMean();
-                var attribution = endpointAttributionService.analyze(s, zSyn, zIcmp, zAvgSize,
-                        zTrafficVolume, zFlows, zPortVar, baselineMeanSize);
-                incidentService.handleAttackDetection(sensorId, probability,
-                        "Wykryto anomalię w segmencie: " + sensorId, attribution);
-            } else {
-                incidentService.endAttack(sensorId);
-            }
-        } finally {
-            // Bez zmian w logice uczenia; błąd obsługi alertu nie rozmraża baseline.
-            baselineService.addObservation(prefix + "SYNS_PER_SEC", s.synCount(), zSyn, attackDetected);
-            baselineService.addObservation(prefix + "ICMPS_PER_SEC", s.icmpCount(), zIcmp, attackDetected);
-            baselineService.addObservation(prefix + "AVG_PACKET_SIZE", s.averageFrameSizeBytes(), zAvgSize, attackDetected);
-            baselineService.addObservation(prefix + "TRAFFIC_VOLUME_BYTES_PER_SEC", s.trafficVolumeBytesPerSecond(), zTrafficVolume, attackDetected);
-            baselineService.addObservation(prefix + "ACTIVE_FLOWS", s.uniqueFlowCount(), zFlows, attackDetected);
-            baselineService.addObservation(prefix + "GLOBAL_PORT_DIVERSITY", s.portDiversity(), zPortVar, attackDetected);
-            baselineService.recordSensorState(sensorId, probability);
+        if (attackDetected) {
+            log.error("!!! WYKRYTO POWAŻNĄ ANOMALIĘ W SEGMENCIE: [{}] !!!", sensorId);
+            var attribution = endpointAttributionService.analyze(s, z.syn(), z.icmp(), z.avgSize(),
+                    z.volume(), z.flows(), z.ports(), baselineMeanSize);
+            incidentService.handleAttackDetection(sensorId, probability,
+                    "Wykryto anomalię w segmencie: " + sensorId, attribution);
+        } else {
+            incidentService.endAttack(sensorId);
         }
     }
 

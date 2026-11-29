@@ -6,6 +6,7 @@ import com.ids.ids_controller.model.SensorMetadata;
 import com.ids.ids_controller.model.TargetMetadata;
 import com.ids.ids_controller.model.SiemTargetMetadata;
 import org.idmefv2.IDMEFValidator;
+import jakarta.annotation.PreDestroy;
 import org.idmefv2.IDMEFObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,9 +16,11 @@ import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import reactor.core.scheduler.Scheduler;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -34,6 +37,13 @@ public class IncidentService {
     private final AssetMetadataService assetMetadataService;
 
     private final IDMEFValidator idmefValidator = new IDMEFValidator();
+    // Jeden worker chroni współdzielony walidator; ograniczona kolejka chroni RAM.
+    private final Scheduler idmefScheduler = Schedulers.newBoundedElastic(1, 256, "idmef");
+
+    @PreDestroy
+    public void stopIdmefScheduler() {
+        idmefScheduler.dispose();
+    }
 
     public IncidentService(AssetMetadataService assetMetadataService) {
         this.assetMetadataService = assetMetadataService;
@@ -53,24 +63,18 @@ public class IncidentService {
 
     public void handleAttackDetection(String sensorId, double probability, String description,
                                       EndpointAttributionService.Result attribution) {
-        // Wywoływane przez pojedynczy strumień StatisticsAggregator.
         SensorContext.Update update = getOrCreateContext(sensorId)
                 .startAttackOrUpdate(probability, description, attribution);
         Incident incident = update.incident();
         if (update.started()) {
-            // Walidacja raz, na początku incydentu; wysyłka HTTP pozostaje asynchroniczna.
-            String json = buildAndValidateIdmef(incident, attribution.feature());
-            Incident initial = incident.withIdmefJson(json);
-            incidentRepository.put(initial.id(), initial);
-            if (json != null) broadcastAlertToSiems(json, initial.id());
+            incidentRepository.put(incident.id(), incident);
+            generateInitialAlertAsync(incident, attribution.feature());
             log.info("Rozpoczęto incydent {} sensora {}: Source={}, Target={}, cecha={}, niepełna atrybucja={}",
-                    initial.id(), sensorId, initial.sourceIps(), initial.targetIps(),
-                    attribution.feature(), initial.attributionIncomplete());
+                    incident.id(), sensorId, incident.sourceIps(), incident.targetIps(),
+                    attribution.feature(), incident.attributionIncomplete());
         } else {
-            // Lokalna aktualizacja; zachowujemy dokładnie pierwotny komunikat IDMEF.
             updateRepository(incident);
         }
-        // Rejestruj także cele wykryte po wysłaniu pierwszego alertu.
         for (String targetIp : incident.targetIps()) {
             assetMetadataService.registerTargetIfAbsent(targetIp);
         }
@@ -86,6 +90,15 @@ public class IncidentService {
         }
     }
 
+    private void generateInitialAlertAsync(Incident initial, EndpointAttributionService.Feature feature) {
+        Mono.fromCallable(() -> buildAndValidateIdmef(initial, feature))
+                .subscribeOn(idmefScheduler)
+                .subscribe(json -> {
+                    incidentRepository.computeIfPresent(initial.id(), (id, latest) -> latest.withIdmefJson(json));
+                    broadcastAlertToSiems(json, initial.id());
+                }, error -> log.error("Nie udało się przetworzyć alertu IDMEF {}", initial.id(), error));
+    }
+
     private void updateRepository(Incident incident) {
         incidentRepository.compute(incident.id(), (id, previous) ->
                 incident.withIdmefJson(previous == null ? null : previous.idmefJson()));
@@ -99,7 +112,7 @@ public class IncidentService {
 
             String isoTimestamp = DateTimeFormatter.ISO_INSTANT
                     .format(incident.timestamp().atOffset(ZoneOffset.UTC));
-            msg.put("CreateTime", isoTimestamp);
+            msg.put("CreateTime", DateTimeFormatter.ISO_INSTANT.format(Instant.now()));
             msg.put("StartTime", isoTimestamp);
             String description = incident.description() != null ? incident.description() : "Wykryto anomalię sieciową Z-Score";
             msg.put("Description", description + ". Source/Target: heurystyczna atrybucja z pierwszego anomalnego okna; dominująca cecha: " + feature
@@ -134,7 +147,7 @@ public class IncidentService {
             sensorList.add(sensor);
             msg.put("Sensor", sensorList);
 
-            // TARGET - nie podstawiamy adresu sondy, jeśli cel jest nieznany.
+            // TARGET
             List<IDMEFObject> targetList = new ArrayList<>();
             for (String targetIp : incident.targetIps()) {
                 assetMetadataService.registerTargetIfAbsent(targetIp);

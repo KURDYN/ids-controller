@@ -271,6 +271,7 @@ public class FeatureExtractor {
         SensorState state = sensorStates.get(sensorId);
 
         if (state == null) {
+            sensorStates.computeIfAbsent(sensorId, k -> new SensorState());
             return FeatureWindow.empty();
         }
 

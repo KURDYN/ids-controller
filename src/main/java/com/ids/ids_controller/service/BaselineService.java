@@ -1,4 +1,3 @@
-
 package com.ids.ids_controller.service;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -12,241 +11,182 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedDeque;
 
 @Service
 public class BaselineService {
     private static final Logger log = LoggerFactory.getLogger(BaselineService.class);
-    private final ObjectMapper objectMapper = new ObjectMapper();
-
-    private final Map<String, Deque<Double>> historyMap = new ConcurrentHashMap<>();
-    private final Map<String, Deque<Long>> timestampsMap = new ConcurrentHashMap<>();
-    private final Map<String, Deque<Double>> anomalyHistoryMap = new ConcurrentHashMap<>();
-
     private static final int MAX_WINDOW_SIZE = 86400;
+    private static final int MIN_OBSERVATIONS = 30;
+    private static final int LEARNING_DELAY_WINDOWS = 3;
+    private final ObjectMapper objectMapper = new ObjectMapper();
     private final Map<String, BaselineStats> currentStats = new ConcurrentHashMap<>();
 
-    public void addObservation(String featureName, double rawValue, double zScoreValue, boolean attackDetected) {
-        if (!Double.isFinite(rawValue) || !Double.isFinite(zScoreValue)) {
-            log.warn("Pominięto nieprawidłową obserwację dla {}: raw={}, z={}", featureName, rawValue, zScoreValue);
-            return;
+    // Dostęp pod monitorem BaselineService: wspólna decyzja dla całego okna sensora.
+    private final Map<String, Deque<Observation>> pending = new HashMap<>();
+    private final Map<String, Deque<HistoryPoint>> history = new ConcurrentHashMap<>();
+
+    public record Features(double syn, double icmp, double avgSize, double volume,
+                           double flows, double ports) {
+        boolean finite() {
+            return Double.isFinite(syn) && Double.isFinite(icmp) && Double.isFinite(avgSize)
+                    && Double.isFinite(volume) && Double.isFinite(flows) && Double.isFinite(ports);
         }
+    }
+    private record Observation(Features raw, boolean hasFrames) {}
+    private record HistoryPoint(long timestamp, double probability, Features z) {}
 
-        BaselineStats stats = currentStats.computeIfAbsent(featureName, k -> new BaselineStats());
-
-        if (attackDetected) {
-            log.debug("Pominięto aktualizację baseline dla {} - trwa atak.", featureName);
-        } else stats.update(rawValue);
-
-        appendBounded(historyMap.computeIfAbsent(featureName, k -> new ConcurrentLinkedDeque<>()), zScoreValue);
+    // Jednostki odpowiadają cechom wejściowym; wartości początkowe do walidacji.
+    private static double minStdDev(String featureName) {
+        String feature = featureName.substring(featureName.lastIndexOf(':') + 1);
+        return switch (feature) {
+            case "SYNS_PER_SEC", "ICMPS_PER_SEC", "ACTIVE_FLOWS", "GLOBAL_PORT_DIVERSITY" -> 2.0;
+            case "AVG_PACKET_SIZE" -> 20.0;
+            case "TRAFFIC_VOLUME_BYTES_PER_SEC" -> 1000.0;
+            default -> throw new IllegalArgumentException("Nieznana cecha: " + featureName);
+        };
     }
 
-    private void appendBounded(Deque<Double> history, double value) {
-        while (history.size() >= MAX_WINDOW_SIZE) {
-            history.pollFirst();
-        }
-        history.addLast(value);
-    }
-
-    private void appendBounded(Deque<Long> history, long value) {
-        while (history.size() >= MAX_WINDOW_SIZE) {
-            history.pollFirst();
-        }
-        history.addLast(value);
-    }
-
-    private Double nextOrZero(Iterator<Double> iterator) {
-        return iterator != null && iterator.hasNext() ? iterator.next() : 0.0;
-    }
-
-    // HISTORIA STANU SENSORA
-    public void recordSensorState(String sensorId, double anomalyProbability) {
-        if (!Double.isFinite(anomalyProbability)) {
-            log.warn("Pominięto nieprawidłowe prawdopodobieństwo anomalii dla {}", sensorId);
-            return;
-        }
-
-        long now = Instant.now().toEpochMilli();
-
-        Deque<Long> timestamps = timestampsMap.computeIfAbsent(sensorId, k -> new ConcurrentLinkedDeque<>());
-        Deque<Double> anomalies = anomalyHistoryMap.computeIfAbsent(sensorId, k -> new ConcurrentLinkedDeque<>());
-
-        appendBounded(timestamps, now);
-        appendBounded(anomalies, anomalyProbability);
-    }
-
-    // POBIERANIE HISTORII DLA WYKRESÓW
-    public List<Map<String, Object>> getSensorHistory(String sensorId) {
-        Deque<Long> timestamps = timestampsMap.get(sensorId);
-
-        if (timestamps == null || timestamps.isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        String prefix = sensorId + ":";
-        Deque<Double> anomalies = anomalyHistoryMap.get(sensorId);
-        Deque<Double> syns = historyMap.get(prefix + "SYNS_PER_SEC");
-        Deque<Double> icmps = historyMap.get(prefix + "ICMPS_PER_SEC");
-        Deque<Double> avgSize = historyMap.get(prefix + "AVG_PACKET_SIZE");
-        Deque<Double> trafficVolume = historyMap.get(prefix + "TRAFFIC_VOLUME_BYTES_PER_SEC");
-        Deque<Double> flows = historyMap.get(prefix + "ACTIVE_FLOWS");
-        Deque<Double> portVar = historyMap.get(prefix + "GLOBAL_PORT_DIVERSITY");
-        List<Map<String, Object>> result = new ArrayList<>();
-        Iterator<Long> timeIt = timestamps.iterator();
-
-        Iterator<Double> anomIt = anomalies != null ? anomalies.iterator() : null;
-        Iterator<Double> synsIt = syns != null ? syns.iterator() : null;
-        Iterator<Double> icmpsIt = icmps != null ? icmps.iterator() : null;
-        Iterator<Double> avgSizeIt = avgSize != null ? avgSize.iterator() : null;
-        Iterator<Double> trafficVolumeIt = trafficVolume != null ? trafficVolume.iterator() : null;
-        Iterator<Double> flowsIt = flows != null ? flows.iterator() : null;
-        Iterator<Double> portVarIt = portVar != null ? portVar.iterator() : null;
-
-        while (timeIt.hasNext()) {
-            Map<String, Object> point = new HashMap<>();
-            point.put("timestamp", timeIt.next());
-            point.put("anomalyProbability", nextOrZero(anomIt));
-            point.put("zSyn", nextOrZero(synsIt));
-            point.put("zIcmp", nextOrZero(icmpsIt));
-            point.put("zAvgSize", nextOrZero(avgSizeIt));
-            point.put("zTrafficVolume", nextOrZero(trafficVolumeIt));
-            point.put("zFlows", nextOrZero(flowsIt));
-            point.put("zPortVar", nextOrZero(portVarIt));
-
-            result.add(point);
-        }
-
-        return result;
-    }
-
-    public double calculateZScore(String featureName, double currentValue) {
-
-        if (!Double.isFinite(currentValue)) {
-            return 0.0;
-        }
-
+    public synchronized double calculateZScore(String featureName, double currentValue) {
+        if (!Double.isFinite(currentValue)) return 0.0;
         BaselineStats stats = currentStats.get(featureName);
-
-        // Minimum 30 obserwacji do rozpoczęcia analizy.
-        if (stats == null || stats.getCount() < 30) {
-            return 0.0;
-        }
-
+        if (stats == null || stats.getCount() < MIN_OBSERVATIONS) return 0.0;
         double mean = stats.getMean();
         double stdDev = stats.getStdDev();
+        if (!Double.isFinite(mean) || !Double.isFinite(stdDev)) return 0.0;
+        return (currentValue - mean) / Math.max(stdDev, minStdDev(featureName));
+    }
 
-        if (!Double.isFinite(stdDev) || stdDev < 0.0001) {
-            return 0.0;
+    // Historia jest aktualizowana od razu; Welford dopiero po trzech kolejnych
+    // oknach bez detekcji. Wykrycie ataku usuwa wszystkie oczekujące próbki sensora.
+    public synchronized void recordWindow(String sensorId, Features raw, Features z,
+                                          boolean hasFrames, double probability, boolean attackDetected) {
+        Deque<Observation> queue = pending.computeIfAbsent(sensorId, id -> new ArrayDeque<>());
+        if (attackDetected || !raw.finite() || !z.finite() || !Double.isFinite(probability)) {
+            int discarded = queue.size();
+            queue.clear();
+            if (attackDetected) log.debug("Baseline zamrożony dla {}; odrzucono {} oczekujących okien", sensorId, discarded);
+        } else {
+            queue.addLast(new Observation(raw, hasFrames));
+            if (queue.size() > LEARNING_DELAY_WINDOWS) {
+                commit(sensorId, queue.removeFirst());
+            }
         }
+        if (!z.finite() || !Double.isFinite(probability)) return;
+        Deque<HistoryPoint> points = history.computeIfAbsent(sensorId, id -> new ArrayDeque<>());
+        synchronized (points) {
+            if (points.size() >= MAX_WINDOW_SIZE) points.removeFirst();
+            points.addLast(new HistoryPoint(Instant.now().toEpochMilli(), probability, z));
+        }
+    }
 
-        return (currentValue - mean) / stdDev;
+    public synchronized void discardPending(String sensorId) {
+        Deque<Observation> queue = pending.get(sensorId);
+        if (queue != null) queue.clear();
+    }
+
+    private void commit(String sensorId, Observation observation) {
+        String prefix = sensorId + ":";
+        Features r = observation.raw();
+        update(prefix + "SYNS_PER_SEC", r.syn());
+        update(prefix + "ICMPS_PER_SEC", r.icmp());
+        if (observation.hasFrames()) update(prefix + "AVG_PACKET_SIZE", r.avgSize());
+        update(prefix + "TRAFFIC_VOLUME_BYTES_PER_SEC", r.volume());
+        update(prefix + "ACTIVE_FLOWS", r.flows());
+        update(prefix + "GLOBAL_PORT_DIVERSITY", r.ports());
+    }
+    private void update(String feature, double value) {
+        currentStats.computeIfAbsent(feature, key -> new BaselineStats()).update(value);
+    }
+
+    public List<Map<String, Object>> getSensorHistory(String sensorId) {
+        Deque<HistoryPoint> points = history.get(sensorId);
+        if (points == null) return List.of();
+        List<HistoryPoint> snapshot;
+        synchronized (points) { snapshot = new ArrayList<>(points); }
+        List<Map<String, Object>> result = new ArrayList<>(snapshot.size());
+        for (HistoryPoint p : snapshot) {
+            Features z = p.z();
+            Map<String, Object> point = new HashMap<>();
+            point.put("timestamp", p.timestamp());
+            point.put("anomalyProbability", p.probability());
+            point.put("zSyn", z.syn());
+            point.put("zIcmp", z.icmp());
+            point.put("zAvgSize", z.avgSize());
+            point.put("zTrafficVolume", z.volume());
+            point.put("zFlows", z.flows());
+            point.put("zPortVar", z.ports());
+            result.add(point);
+        }
+        return result;
     }
 
     public Map<String, BaselineStats> getCurrentProfile() {
         return Collections.unmodifiableMap(currentStats);
     }
 
-    // EKSPORT PROFILU
     public void exportProfile(String filePath) throws IOException {
         Map<String, BaselineStatsDTO> exportData = new HashMap<>();
-
-        currentStats.forEach((key, stats) -> {
-            exportData.put(key, new BaselineStatsDTO(stats.getCount(), stats.getMean(), stats.getM2()));
-        });
-
+        synchronized (this) {
+            currentStats.forEach((key, stats) -> exportData.put(key,
+                    new BaselineStatsDTO(stats.getCount(), stats.getMean(), stats.getM2())));
+        }
         objectMapper.writeValue(new File(filePath), exportData);
-
-        log.info("Wyeksportowano profil baseline do: {}", filePath);
+        log.info("Wyeksportowano zatwierdzony profil baseline do: {}", filePath);
     }
 
-    // IMPORT PROFILU
     public void importProfile(String filePath) throws IOException {
         File file = new File(filePath);
-
         if (!file.exists()) {
             log.warn("Nie znaleziono pliku profilu baseline: {}", filePath);
             return;
         }
-
-        Map<String, BaselineStatsDTO> importedData = objectMapper.readValue(file, objectMapper.getTypeFactory().constructMapType(HashMap.class, String.class, BaselineStatsDTO.class));
-
-        importedData.forEach((key, dto) -> {
-            if (dto.count() < 0 || !Double.isFinite(dto.mean()) || !Double.isFinite(dto.m2()) || dto.m2() < 0) {
-                log.warn("Pominięto nieprawidłowy profil baseline: {}", key);
-                return;
-            }
-
-            BaselineStats stats = new BaselineStats();
-            stats.setFromDTO(dto.count(), dto.mean(), dto.m2());
-            currentStats.put(key, stats);
-        });
-
-        log.info("Zaimportowano profil baseline z pliku: {}. Cechy: {}", filePath, currentStats.keySet());
+        Map<String, BaselineStatsDTO> importedData = objectMapper.readValue(file,
+                objectMapper.getTypeFactory().constructMapType(HashMap.class, String.class, BaselineStatsDTO.class));
+        synchronized (this) {
+            importedData.forEach((key, dto) -> {
+                if (dto == null || dto.count() < 0 || !Double.isFinite(dto.mean()) || !Double.isFinite(dto.m2()) || dto.m2() < 0) {
+                    log.warn("Pominięto nieprawidłowy profil baseline: {}", key);
+                    return;
+                }
+                BaselineStats stats = new BaselineStats();
+                stats.setFromDTO(dto.count(), dto.mean(), dto.m2());
+                currentStats.put(key, stats);
+            });
+            // Nie zatwierdzamy próbek zebranych przed zmianą profilu.
+            pending.clear();
+        }
+        log.info("Zaimportowano profil baseline z pliku: {}", filePath);
     }
 
-    // ALGORYTM WELFORDA
-
+    // Welford: bez zmiany algorytmu ani formatu count/mean/m2.
     public static class BaselineStats {
-
-        private long count = 0;
-        private double mean = 0.0;
-        private double m2 = 0.0;
-
+        private long count;
+        private double mean;
+        private double m2;
         public synchronized void update(double x) {
-            if (!Double.isFinite(x)) {
-                throw new IllegalArgumentException(
-                        "Wartość obserwacji musi być skończona."
-                );
-            }
+            if (!Double.isFinite(x)) throw new IllegalArgumentException("Wartość obserwacji musi być skończona.");
             count++;
-
             double delta = x - mean;
             mean += delta / count;
-
             double delta2 = x - mean;
             m2 += delta * delta2;
         }
-
         public synchronized void remove(double x) {
-            if (count <= 1) {
-                count = 0;
-                mean = 0;
-                m2 = 0;
-                return;
-            }
-
+            if (count <= 1) { count = 0; mean = 0; m2 = 0; return; }
             double oldMean = (count * mean - x) / (count - 1);
-            m2 -= (x - mean) * (x - oldMean);
+            m2 = Math.max(0, m2 - (x - mean) * (x - oldMean));
             mean = oldMean;
             count--;
         }
-
         public synchronized void setFromDTO(long count, double mean, double m2) {
-            this.count = count;
-            this.mean = mean;
-            this.m2 = m2;
+            this.count = count; this.mean = mean; this.m2 = m2;
         }
-
-        public synchronized long getCount() {
-            return count;
-        }
-
-        public synchronized double getMean() {
-            return mean;
-        }
-
-        public synchronized double getM2() {
-            return m2;
-        }
-
-        public synchronized double getStdDev() {
-            return (count < 2) ? 0.0 : Math.sqrt(m2 / (count - 1));
-        }
+        public synchronized long getCount() { return count; }
+        public synchronized double getMean() { return mean; }
+        public synchronized double getM2() { return m2; }
+        public synchronized double getStdDev() { return count < 2 ? 0.0 : Math.sqrt(m2 / (count - 1)); }
     }
-    private record BaselineStatsDTO(
-            @JsonProperty("count") long count,
-            @JsonProperty("mean") double mean,
-            @JsonProperty("m2") double m2
-    ) {
-    }
+    private record BaselineStatsDTO(@JsonProperty("count") long count,
+                                    @JsonProperty("mean") double mean,
+                                    @JsonProperty("m2") double m2) {}
 }

@@ -25,14 +25,29 @@ public final class WindowAnalysis {
                 baseline.calculateZScore(p + "TRAFFIC_VOLUME_BYTES_PER_SEC", raw.volume()),
                 baseline.calculateZScore(p + "ACTIVE_FLOWS", raw.flows()),
                 baseline.calculateZScore(p + "GLOBAL_PORT_DIVERSITY", raw.ports()));
-        double score = fuzzy.analyze(z.syn(), z.icmp(), z.avgSize(), z.volume(), z.flows(), z.ports());
+        double score = normalizeScore(fuzzy.analyze(z.syn(), z.icmp(), z.avgSize(), z.volume(), z.flows(), z.ports()));
         var size = baseline.getCurrentProfile().get(p + "AVG_PACKET_SIZE");
-        return new Decision(raw, z, score, score > threshold, size == null ? Double.NaN : size.getMean());
+        return new Decision(raw, z, score, score >= threshold, size == null ? Double.NaN : size.getMean());
     }
 
     public static EndpointAttributionService.Result attribute(FeatureExtractor.FeatureWindow window,
                 Decision d, EndpointAttributionService service) {
         var z = d.z();
         return service.analyze(window, z.syn(), z.icmp(), z.avgSize(), z.volume(), z.flows(), z.ports(), d.baselineMeanSize());
+    }
+
+    private static double normalizeScore(double score) {
+        if (!Double.isFinite(score)) {
+            throw new IllegalArgumentException(
+                    "Nieprawidłowy wynik modelu rozmytego"
+            );
+        }
+
+        double boundedScore = Math.max(
+                0.0,
+                Math.min(100.0, score)
+        );
+
+        return Math.round(boundedScore * 100.0) / 100.0;
     }
 }

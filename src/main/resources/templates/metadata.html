@@ -8,6 +8,7 @@
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
   <link rel="stylesheet"
         href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+<script src="/js/ids-security.js"></script>
 </head>
 <body class="bg-light">
 
@@ -30,7 +31,7 @@
           <a class="nav-link active fw-bold" href="/metadata">Ustawienia</a>
         </li>
         <li class="nav-item"><a class="nav-link" href="/laboratory">Laboratorium</a></li>
-      </ul>
+      </ul><button type="button" class="btn btn-outline-light btn-sm" onclick="idsLogout()">Wyloguj</button>
     </div>
   </div>
 </nav>
@@ -369,12 +370,33 @@
 </div>
 
 <script>
+  function cell(row, value, classes = '') {
+    const td = row.insertCell(); td.className = classes; td.textContent = value ?? ''; return td;
+  }
+  function display(value) { return value == null || value === 'null' || value === '' ? 'Nieustawione' : String(value); }
+  function button(parent, title, classes, action) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = classes;
+    b.textContent = title; b.addEventListener('click', action); parent.append(b); return b;
+  }
+  function emptyRow(tbody, columns, message) {
+    const td = cell(tbody.insertRow(), message, 'text-center text-muted'); td.colSpan = columns;
+  }
+  async function loadRows(url, tbodyId, columns, render, emptyMessage) {
+    try {
+      const response = await idsFetch(url); if (!response.ok) throw new Error('HTTP '+response.status);
+      const rows = await response.json(); if (!Array.isArray(rows)) throw new Error('Nieprawidłowa odpowiedź');
+      const tbody = document.getElementById(tbodyId); tbody.replaceChildren();
+      if (!rows.length) emptyRow(tbody, columns, emptyMessage);
+      else rows.forEach(item => render(tbody.insertRow(), item));
+    } catch (e) { console.error('Błąd pobierania konfiguracji:', e); }
+  }
+
   let sensorModal;
   let targetModal;
   let targetAddModal;
   let siemModal;
 
-  let siemCache = [];
+  
 
   document.addEventListener("DOMContentLoaded", () => {
     sensorModal = new bootstrap.Modal(document.getElementById('sensorEditModal'));
@@ -395,47 +417,20 @@
 
   // Funkcje Obsługi Sond
   function refreshSensorConfig() {
-    fetch('/dashboard/configuration/sensors')
-            .then(response => response.json())
-            .then(sensors => {
-              const tbody = document.getElementById('config-table-body');
-              if (!sensors || sensors.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">Brak aktywnych sond online. Skonfiguruj agentów.</td></tr>';
-                return;
-              }
-
-              let html = '';
-              sensors.forEach(s => {
-                const nameDisplay = (s.name === 'null' || !s.name) ? '<span class="text-muted small">Nieustawiona</span>' : s.name;
-                const hostDisplay = (s.hostname === 'null' || !s.hostname) ? '<span class="text-muted small">Nieustawiony</span>' : s.hostname;
-                const modelDisplay = (s.model === 'null' || !s.model) ? '<span class="text-muted small">Nieustawiony</span>' : s.model;
-                const locDisplay = (s.location === 'null' || !s.location) ? '<span class="text-muted small">Nieustawiona</span>' : s.location;
-
-                html += `
-                    <tr>
-                        <td class="font-monospace fw-bold">${s.sensorId}</td>
-                        <td>${nameDisplay}</td>
-                        <td>${hostDisplay}</td>
-                        <td>${modelDisplay}</td>
-                        <td>${locDisplay}</td>
-                        <td>
-                            <button class="btn btn-sm btn-dark" onclick="openSensorEditModal('${s.sensorId}', '${s.name}', '${s.hostname}', '${s.model}', '${s.location}')">
-                                Edytuj
-                            </button>
-                        </td>
-                    </tr>
-                `;
-              });
-              tbody.innerHTML = html;
-            });
+    return loadRows('/dashboard/configuration/sensors', 'config-table-body', 6, (row,s) => {
+      cell(row,s.sensorId,'font-monospace fw-bold');
+      [s.name,s.hostname,s.model,s.location].forEach(v=>cell(row,display(v)));
+      button(cell(row,''),'Edytuj','btn btn-sm btn-dark',()=>openSensorEditModal(s.sensorId,s.name,s.hostname,s.model,s.location));
+    }, 'Brak aktywnych sond online. Skonfiguruj agentów.');
   }
+
 
   function openSensorEditModal(id, name, hostname, model, location) {
     document.getElementById('modal-sensor-ip').innerText = id;
-    document.getElementById('form-sensor-name').value = name === 'null' ? '' : name;
-    document.getElementById('form-sensor-hostname').value = hostname === 'null' ? '' : hostname;
-    document.getElementById('form-sensor-model').value = model === 'null' ? '' : model;
-    document.getElementById('form-sensor-location').value = location === 'null' ? '' : location;
+    document.getElementById('form-sensor-name').value = (name == null || name === 'null') ? '' : name;
+    document.getElementById('form-sensor-hostname').value = (hostname == null || hostname === 'null') ? '' : hostname;
+    document.getElementById('form-sensor-model').value = (model == null || model === 'null') ? '' : model;
+    document.getElementById('form-sensor-location').value = (location == null || location === 'null') ? '' : location;
     sensorModal.show();
   }
 
@@ -448,7 +443,7 @@
       location: document.getElementById('form-sensor-location').value
     };
 
-    fetch(`/dashboard/configuration/sensors/${id}`, {
+    idsFetch(`/dashboard/configuration/sensors/${encodeURIComponent(id)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -456,50 +451,25 @@
       if (response.ok) {
         sensorModal.hide();
         refreshSensorConfig();
-      }
+      } else { alert("Nie udało się zapisać metadanych (HTTP " + response.status + ")"); }
     });
   }
 
   // Funkcje Obsługi Targetów
   function refreshTargetConfig() {
-    fetch('/dashboard/configuration/targets')
-            .then(response => response.json())
-            .then(targets => {
-              const tbody = document.getElementById('target-config-table-body');
-              if (!targets || targets.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">Brak zarejestrowanych celów do konfiguracji.</td></tr>';
-                return;
-              }
-
-              let html = '';
-              targets.forEach(t => {
-                const nameDisplay = (t.name === 'null' || !t.name) ? '<span class="text-muted small">Nieustawiona</span>' : t.name;
-                const hostDisplay = (t.hostname === 'null' || !t.hostname) ? '<span class="text-muted small">Nieustawiony</span>' : t.hostname;
-                const locDisplay = (t.location === 'null' || !t.location) ? '<span class="text-muted small">Nieustawiona</span>' : t.location;
-
-                html += `
-                    <tr>
-                        <td class="font-monospace fw-bold">${t.targetIp}</td>
-                        <td>${nameDisplay}</td>
-                        <td>${hostDisplay}</td>
-                        <td>${locDisplay}</td>
-                        <td>
-                            <button class="btn btn-sm btn-dark" onclick="openTargetEditModal('${t.targetIp}', '${t.name}', '${t.hostname}', '${t.location}')">
-                                Edytuj
-                            </button>
-                        </td>
-                    </tr>
-                `;
-              });
-              tbody.innerHTML = html;
-            });
+    return loadRows('/dashboard/configuration/targets', 'target-config-table-body', 5, (row,t) => {
+      cell(row,t.targetIp,'font-monospace fw-bold');
+      [t.name,t.hostname,t.location].forEach(v=>cell(row,display(v)));
+      button(cell(row,''),'Edytuj','btn btn-sm btn-dark',()=>openTargetEditModal(t.targetIp,t.name,t.hostname,t.location));
+    }, 'Brak zarejestrowanych celów.');
   }
+
 
   function openTargetEditModal(ip, name, hostname, location) {
     document.getElementById('modal-target-ip').innerText = ip;
-    document.getElementById('form-target-name').value = name === 'null' ? '' : name;
-    document.getElementById('form-target-hostname').value = hostname === 'null' ? '' : hostname;
-    document.getElementById('form-target-location').value = location === 'null' ? '' : location;
+    document.getElementById('form-target-name').value = (name == null || name === 'null') ? '' : name;
+    document.getElementById('form-target-hostname').value = (hostname == null || hostname === 'null') ? '' : hostname;
+    document.getElementById('form-target-location').value = (location == null || location === 'null') ? '' : location;
     targetModal.show();
   }
 
@@ -511,7 +481,7 @@
       location: document.getElementById('form-target-location').value
     };
 
-    fetch(`/dashboard/configuration/targets/${ip}`, {
+    idsFetch(`/dashboard/configuration/targets/${encodeURIComponent(ip)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -519,7 +489,7 @@
       if (response.ok) {
         targetModal.hide();
         refreshTargetConfig();
-      }
+      } else { alert("Nie udało się zapisać metadanych (HTTP " + response.status + ")"); }
     });
   }
 
@@ -544,7 +514,7 @@
       location: document.getElementById('form-add-target-location').value
     };
 
-    fetch(`/dashboard/configuration/targets/${ip}`, {
+    idsFetch(`/dashboard/configuration/targets/${encodeURIComponent(ip)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -552,50 +522,22 @@
       if (response.ok) {
         targetAddModal.hide();
         refreshTargetConfig();
-      }
+      } else { alert("Nie udało się zapisać metadanych (HTTP " + response.status + ")"); }
     });
   }
 
   // Funkcje Obsługi Celów SIEM
   function refreshSiemConfig() {
-    fetch('/dashboard/configuration/siem')
-            .then(response => response.json())
-            .then(siems => {
-              siemCache = siems || [];
-              const tbody = document.getElementById('siem-config-table-body');
-              if (!siems || siems.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">Brak zarejestrowanych celów SIEM.</td></tr>';
-                return;
-              }
-
-              let html = '';
-              siems.forEach(s => {
-                const statusBadge = s.enabled
-                        ? '<span class="badge bg-success">TAK</span>'
-                        : '<span class="badge bg-secondary">NIE</span>';
-
-                html += `
-                    <tr>
-                        <td class="fw-bold">${s.name}</td>
-                        <td class="font-monospace">${s.host}</td>
-                        <td class="font-monospace">${s.port}</td>
-                        <td>${statusBadge}</td>
-                        <td>
-                            <div class="btn-group" role="group">
-                                <button class="btn btn-sm btn-dark" onclick="openEditSiemModal('${s.id}')">
-                                    Edytuj
-                                </button>
-                                <button class="btn btn-sm btn-outline-danger" onclick="deleteSiemTarget('${s.id}')">
-                                    Usuń
-                                </button>
-                            </div>
-                        </td>
-                    </tr>
-                `;
-              });
-              tbody.innerHTML = html;
-            });
+    return loadRows('/dashboard/configuration/siem', 'siem-config-table-body', 5, (row,s) => {
+      cell(row,s.name,'fw-bold'); cell(row,s.host,'font-monospace'); cell(row,s.port,'font-monospace');
+      const badge = document.createElement('span'); badge.className = 'badge '+(s.enabled?'bg-success':'bg-secondary');
+      badge.textContent = s.enabled?'TAK':'NIE'; cell(row,'').append(badge);
+      const group = document.createElement('div'); group.className='btn-group'; cell(row,'').append(group);
+      button(group,'Edytuj','btn btn-sm btn-dark',()=>openEditSiemModal(s));
+      button(group,'Usuń','btn btn-sm btn-outline-danger',()=>deleteSiemTarget(s.id));
+    }, 'Brak zarejestrowanych celów SIEM.');
   }
+
 
   function openAddSiemModal() {
     document.getElementById('siem-modal-title').innerText = 'Dodaj Cel SIEM';
@@ -608,8 +550,7 @@
     siemModal.show();
   }
 
-  function openEditSiemModal(id) {
-    const item = siemCache.find(s => s.id === id);
+  function openEditSiemModal(item) {
     if (!item) return;
 
     document.getElementById('siem-modal-title').innerText = 'Edycja Celu SIEM';
@@ -637,11 +578,11 @@
       id: id || null,
       name: name,
       host: host,
-      port: parseInt(portVal, 10),
+      port: Number(portVal),
       enabled: document.getElementById('form-siem-enabled').checked
     };
 
-    fetch('/dashboard/configuration/siem', {
+    idsFetch('/dashboard/configuration/siem', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -658,7 +599,7 @@
   function deleteSiemTarget(id) {
     if (!confirm('Czy na pewno chcesz usunąć ten cel SIEM?')) return;
 
-    fetch(`/dashboard/configuration/siem/${id}`, {
+    idsFetch(`/dashboard/configuration/siem/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     }).then(response => {
       if (response.ok) {
@@ -682,10 +623,11 @@
     const file = event.target.files[0];
     if (!file) return;
 
+    if (file.size > 1048576) { alert("Limit pliku: 1 MiB"); event.target.value = ""; return; }
     const formData = new FormData();
     formData.append('file', file);
 
-    fetch('/dashboard/configuration/import', {
+    idsFetch('/dashboard/configuration/import', {
       method: 'POST',
       body: formData
     })
@@ -714,7 +656,7 @@
   function loadAttackThreshold() {
     const status = document.getElementById('threshold-status');
 
-    fetch('/dashboard/threshold')
+    idsFetch('/dashboard/threshold')
             .then(response => {
               if (!response.ok) {
                 throw new Error('Nie udało się pobrać progu detekcji.');
@@ -799,7 +741,7 @@
     status.innerText = 'Zapisywanie nowego progu...';
     status.className = 'text-muted small';
 
-    fetch('/dashboard/threshold', {
+    idsFetch('/dashboard/threshold', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'

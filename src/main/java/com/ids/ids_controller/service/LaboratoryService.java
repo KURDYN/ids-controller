@@ -12,6 +12,9 @@ import java.util.stream.Collectors;
 
 @Service
 public class LaboratoryService {
+    private static final long MAX_PCAP_BYTES = 64L * 1024 * 1024 * 1024;
+    private static final long MAX_TRUTH_BYTES = 512L * 1024 * 1024;
+    private static final int MAX_TRUTH_LINE_CHARS = 256 * 1024;
     private final ObjectMapper json;
     private final Path inputDir = Path.of("laboratory-data").toAbsolutePath().normalize();
     private final Path outputDir = Path.of("laboratory-results").toAbsolutePath().normalize();
@@ -21,7 +24,12 @@ public class LaboratoryService {
     public Map<String, BaselineService.ProfileEntry> profile() { return profiles.snapshotProfile(); }
     public void replaceProfile(Map<String, BaselineService.ProfileEntry> entries) { profiles.replaceProfile(entries); }
     public record TrainingRequest(String pcap, String sensorId, boolean benignConfirmed) {}
-    public record RunRequest(String pcap, String groundTruth, String sensorId, double threshold, String mode) {}
+    public record RunRequest(String pcap, String groundTruth, String sensorId, Double threshold, String mode) {
+
+        public RunRequest(String pcap, String groundTruth, String sensorId, double threshold, String mode) {
+            this(pcap, groundTruth, sensorId, Double.valueOf(threshold), mode);
+        }
+    }
     public record Truth(long epochSecond, String label, List<String> categories,
                         List<String> sourceIps, List<String> targetIps, List<String> pairs) {}
     public record TrainingResult(PcapWindowReader.Summary capture, Map<String, BaselineService.ProfileEntry> profile) {}
@@ -38,11 +46,13 @@ public class LaboratoryService {
         }
     }
     private Path input(String name, String ext) throws IOException {
-        if (name == null || name.isBlank() || name.contains("/") || name.contains("\\")
+        if (name == null || name.length() > 255 || name.isBlank() || name.contains("/") || name.contains("\\")
                 || !name.toLowerCase(Locale.ROOT).endsWith(ext)) throw new IllegalArgumentException("Nieprawidłowa nazwa pliku");
         Path p = inputDir.resolve(name).normalize();
         if (!p.getParent().equals(inputDir) || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
             throw new IllegalArgumentException("Brak pliku w laboratory-data: " + name);
+        long limit = ".pcap".equals(ext) ? MAX_PCAP_BYTES : MAX_TRUTH_BYTES;
+        if (Files.size(p) > limit) throw new IllegalArgumentException("Plik przekracza limit rozmiaru laboratorium; podziel go");
         return p;
     }
     private static void sensor(String id) {
@@ -50,6 +60,7 @@ public class LaboratoryService {
     }
     private void acquire() { if (!experiment.tryAcquire()) throw new IllegalStateException("Trwa już eksperyment"); }
     public TrainingResult train(TrainingRequest request) throws IOException {
+        if (request == null) throw new IllegalArgumentException("Brak danych eksperymentu");
         sensor(request.sensorId());
         if (!request.benignConfirmed()) throw new IllegalArgumentException("Potwierdź wydzielenie wyłącznie benign PCAP");
         acquire();
@@ -81,8 +92,9 @@ public class LaboratoryService {
         return List.copyOf(c);
     }
     public RunResult run(RunRequest request) throws IOException {
+        if (request == null) throw new IllegalArgumentException("Brak danych eksperymentu");
         sensor(request.sensorId());
-        if (!Double.isFinite(request.threshold()) || request.threshold() < 0 || request.threshold() > 100)
+        if (request.threshold() == null || !Double.isFinite(request.threshold()) || request.threshold() < 0 || request.threshold() > 100)
             throw new IllegalArgumentException("Próg musi należeć do 0–100");
         boolean adaptive = "adaptive".equals(request.mode());
         if (!adaptive && !"frozen".equals(request.mode())) throw new IllegalArgumentException("Nieznany tryb uczenia");
@@ -196,6 +208,16 @@ public class LaboratoryService {
         var d = digest(); try (var in = new java.security.DigestInputStream(Files.newInputStream(p), d)) { in.transferTo(OutputStream.nullOutputStream()); }
         return java.util.HexFormat.of().formatHex(d.digest());
     }
+    private static String boundedLine(BufferedReader reader) throws IOException {
+        StringBuilder line = new StringBuilder();
+        int c;
+        while ((c = reader.read()) != -1) {
+            if (c == '\n') break;
+            if (line.length() >= MAX_TRUTH_LINE_CHARS) throw new IOException("Za długa linia ground truth");
+            line.append((char)c);
+        }
+        return c == -1 && line.isEmpty() ? null : line.toString();
+    }
     private final class TruthReader implements AutoCloseable {
         private final BufferedReader reader; private Truth next; private long previous = Long.MIN_VALUE;
         TruthReader(Path p) throws IOException {
@@ -204,7 +226,7 @@ public class LaboratoryService {
         }
         private void advance() throws IOException {
             next = null; if (reader == null) return;
-            String line; do { line = reader.readLine(); } while (line != null && line.isBlank());
+            String line; do { line = boundedLine(reader); } while (line != null && line.isBlank());
             if (line == null) return;
             Truth t = json.readValue(line, Truth.class);
             if (t == null || t.epochSecond() <= previous || t.label() == null || !Set.of("ATTACK","BENIGN","UNKNOWN").contains(t.label()))

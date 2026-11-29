@@ -18,6 +18,7 @@
   <style>
     .metric-card { transition: all 0.3s ease; }
   </style>
+<script src="/js/ids-security.js"></script>
 </head>
 <body class="bg-light">
 
@@ -40,7 +41,7 @@
           <a class="nav-link" href="/metadata">Ustawienia</a>
         </li>
         <li class="nav-item"><a class="nav-link" href="/laboratory">Laboratorium</a></li>
-      </ul>
+      </ul><button type="button" class="btn btn-outline-light btn-sm" onclick="idsLogout()">Wyloguj</button>
     </div>
   </div>
 </nav>
@@ -53,16 +54,22 @@
   </div>
 </div>
 
+<template id="sensor-card-template"><div class="card mb-4 shadow-sm">
+  <div class="card-header bg-dark text-white d-flex justify-content-between align-items-center py-3"><div><h5 class="m-0 font-monospace d-inline" data-role="title"></h5><span class="ms-3 text-light small font-monospace" data-role="meta"></span></div><span data-role="badge"></span></div>
+  <div class="card-body bg-white p-4"><div class="row align-items-center mb-4"><div class="col-md-3"><span class="text-muted small d-block">Prawdopodobieństwo anomalii</span><span class="h3 fw-bold m-0" data-role="prob-text"></span></div><div class="col-md-9"><div class="progress" style="height:22px"><div role="progressbar" data-role="prob-bar"></div></div></div></div>
+  <div class="row mb-4" data-role="metrics"></div><div class="p-3 bg-light rounded border"><div class="d-flex justify-content-between align-items-center mb-3"><h6 class="text-muted m-0">Interaktywny wykres aktywności (24h)</h6><button type="button" class="btn btn-sm btn-outline-secondary">Przywróć widok</button></div><div style="position:relative;height:260px"><canvas></canvas></div></div></div>
+</div></template>
+<template id="metric-template"><div class="col-md-4 col-lg-2 mb-3"><div class="card h-100 shadow-sm metric-card"><div class="card-body text-center p-2"><div class="text-uppercase text-muted mb-1" style="font-size:.65rem;overflow:hidden;text-overflow:ellipsis" data-role="metric-name"></div><div class="h5 mb-0 fw-bold font-monospace" data-role="value"></div><small class="text-muted" style="font-size:.7rem">Z-Score</small></div></div></div></template>
 <script>
-  const charts = {};
-  const sensorMetadataCache = {};
+  const charts = Object.create(null);
+  const sensorMetadataCache = Object.create(null);
 
   // Próg detekcji pobierany z backendu (wartość domyślna zgodna z backendem).
   let attackThreshold = 60;
 
   async function fetchAttackThreshold() {
     try {
-      const res = await fetch('/dashboard/threshold');
+      const res = await idsFetch('/dashboard/threshold');
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -80,7 +87,7 @@
 
   async function fetchMetadata() {
     try {
-      const res = await fetch('/dashboard/configuration/sensors');
+      const res = await idsFetch('/dashboard/configuration/sensors');
       if (res.ok) {
         const sensors = await res.json();
         sensors.forEach(s => { sensorMetadataCache[s.sensorId] = s; });
@@ -142,7 +149,7 @@
 
     // Wczytanie historii 24h z REST API
     try {
-      const res = await fetch(`/dashboard/history/${encodeURIComponent(sensorId)}`);
+      const res = await idsFetch(`/dashboard/history/${encodeURIComponent(sensorId)}`);
       if (res.ok) {
         const history = await res.json();
         const chart = charts[chartId];
@@ -173,6 +180,7 @@
 
   const eventSource = new EventSource("/dashboard/stream");
 
+  eventSource.onerror = () => { idsFetch('/auth/csrf').catch(()=>{}); };
   eventSource.onmessage = (event) => {
     const data = JSON.parse(event.data);
     const container = document.getElementById('sensors-container');
@@ -184,9 +192,10 @@
 
     sensorIds.forEach(sensorId => {
       const sensorData = data[sensorId];
-      const safeId = sensorId.replace(/\./g, '_');
+      const safeId = Array.from(new TextEncoder().encode(sensorId), b=>b.toString(16).padStart(2,'0')).join('');
       const cardId = `sensor-card-${safeId}`;
-      const prob = sensorData.anomalyProbability || 0;
+      const score = Number(sensorData.anomalyProbability);
+      const prob = Number.isFinite(score) ? Math.min(100, Math.max(0, score)) : 0;
       const meta = sensorMetadataCache[sensorId] || {};
 
       let barClass = 'bg-primary';
@@ -202,43 +211,20 @@
       }
 
       if (!document.getElementById(cardId)) {
-        const cardHtml = `
-          <div class="card mb-4 shadow-sm ${cardBorder}" id="${cardId}">
-              <div class="card-header bg-dark text-white d-flex justify-content-between align-items-center py-3">
-                  <div>
-                      <h5 class="m-0 font-monospace d-inline">Sonda: ${sensorId}</h5>
-                      <span class="ms-3 text-light small font-monospace" id="meta-${safeId}">
-                          ${meta.name ? `| ${meta.name} (${meta.hostname || ''}) - ${meta.location || ''}` : ''}
-                      </span>
-                  </div>
-                  <span class="badge ${badgeClass}" id="badge-${safeId}">${statusText}</span>
-              </div>
-              <div class="card-body bg-white p-4">
-                  <div class="row align-items-center mb-4">
-                      <div class="col-md-3">
-                          <span class="text-muted small d-block">Prawdopodobieństwo anomalii</span>
-                          <span class="h3 fw-bold m-0" id="prob-text-${safeId}">${prob.toFixed(2)}%</span>
-                      </div>
-                      <div class="col-md-9">
-                          <div class="progress" style="height: 22px;">
-                              <div class="progress-bar ${barClass}" id="prob-bar-${safeId}" role="progressbar" style="width: ${prob}%"></div>
-                          </div>
-                      </div>
-                  </div>
-                  <div class="row mb-4" id="metrics-grid-${safeId}"></div>
-                  <div class="p-3 bg-light rounded border">
-                      <div class="d-flex justify-content-between align-items-center mb-3">
-                          <h6 class="text-muted m-0">Interaktywny wykres aktywności (24h)</h6>
-                          <button class="btn btn-sm btn-outline-secondary" onclick="resetZoom('chart-${safeId}')">Przywróć widok</button>
-                      </div>
-                      <div style="position: relative; height: 260px;">
-                        <canvas id="chart-${safeId}"></canvas>
-                      </div>
-                  </div>
-              </div>
-          </div>
-        `;
-        container.insertAdjacentHTML('beforeend', cardHtml);
+        const card = document.getElementById('sensor-card-template').content.firstElementChild.cloneNode(true);
+        card.id = cardId;
+        if (cardBorder) card.classList.add(cardBorder);
+        card.querySelector('[data-role="title"]').textContent = 'Sonda: ' + sensorId;
+        const metaNode = card.querySelector('[data-role="meta"]'); metaNode.id = `meta-${safeId}`;
+        metaNode.textContent = meta.name ? `| ${meta.name} (${meta.hostname || ''}) - ${meta.location || ''}` : '';
+        const badge = card.querySelector('[data-role="badge"]'); badge.id=`badge-${safeId}`;
+        badge.className=`badge ${badgeClass}`; badge.textContent=statusText;
+        const probText = card.querySelector('[data-role="prob-text"]'); probText.id=`prob-text-${safeId}`; probText.textContent=prob.toFixed(2)+'%';
+        const probBar = card.querySelector('[data-role="prob-bar"]'); probBar.id=`prob-bar-${safeId}`; probBar.className=`progress-bar ${barClass}`; probBar.style.width=prob+'%';
+        card.querySelector('[data-role="metrics"]').id=`metrics-grid-${safeId}`;
+        card.querySelector('canvas').id=`chart-${safeId}`;
+        card.querySelector('button').addEventListener('click',()=>resetZoom(`chart-${safeId}`));
+        container.append(card);
         initChart(sensorId, safeId);
       } else {
         document.getElementById(cardId).classList.toggle(
@@ -265,29 +251,17 @@
 
       // Aktualizacja kafelków Z-Score
       const metricsGrid = document.getElementById(`metrics-grid-${safeId}`);
-      let gridHtml = '';
+      metricsGrid.replaceChildren();
       Object.keys(sensorData).forEach(key => {
         if (key === 'anomalyProbability') return;
-        const val = sensorData[key];
-        const isAnomaly = Math.abs(val) > 3.0;
-        const alertClass = isAnomaly ? 'border-danger text-danger' : 'border-light';
-        const bgClass = isAnomaly ? 'bg-danger-subtle' : 'bg-white';
-
-        gridHtml += `
-          <div class="col-md-4 col-lg-2 mb-3">
-              <div class="card h-100 shadow-sm ${alertClass} ${bgClass} metric-card">
-                  <div class="card-body text-center p-2">
-                      <div class="text-uppercase text-muted mb-1" style="font-size: 0.65rem; letter-spacing: 0.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${key}">
-                          ${key.replace(/_/g, ' ')}
-                      </div>
-                      <div class="h5 mb-0 fw-bold font-monospace">${val.toFixed(3)}</div>
-                      <small class="text-muted" style="font-size: 0.7rem;">Z-Score</small>
-                  </div>
-              </div>
-          </div>
-        `;
+        const val = Number(sensorData[key]); if (!Number.isFinite(val)) return;
+        const tile = document.getElementById('metric-template').content.firstElementChild.cloneNode(true);
+        const card = tile.querySelector('.card');
+        card.classList.add(...(Math.abs(val)>3 ? ['border-danger','text-danger','bg-danger-subtle'] : ['border-light','bg-white']));
+        const label = tile.querySelector('[data-role="metric-name"]'); label.title=key; label.textContent=key.replace(/_/g,' ');
+        tile.querySelector('[data-role="value"]').textContent=val.toFixed(3);
+        metricsGrid.append(tile);
       });
-      metricsGrid.innerHTML = gridHtml;
 
       // Aktualizacja danych w czasie rzeczywistym na istniejącym wykresie
       const chartId = `chart-${safeId}`;

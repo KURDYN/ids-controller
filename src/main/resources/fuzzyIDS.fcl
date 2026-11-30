@@ -55,7 +55,6 @@ END_DEFUZZIFY
 
 RULEBLOCK No1
     AND : PROD;
-    OR : MAX;
     ACT : PROD;
     ACCU : MAX;
 

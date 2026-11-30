@@ -10,16 +10,29 @@ public class FuzzyService {
 
     public FuzzyService() {
         String fileName = "fuzzyIDS.fcl";
-        this.fis = FIS.load(getClass().getClassLoader().getResourceAsStream(fileName), true);
+
+        this.fis = FIS.load(
+                getClass().getClassLoader()
+                        .getResourceAsStream(fileName),
+                true
+        );
 
         if (fis == null) {
-            throw new RuntimeException("Nie można wczytać pliku FCL: " + fileName);
+            throw new RuntimeException(
+                    "Nie można wczytać pliku FCL: " + fileName
+            );
         }
     }
 
-    public double analyze(double zSyn, double zIcmp, double zAvgSize, double zTrafficVolume, double zFlows, double zPorts) {
-        double msi = Math.max(zSyn, zIcmp);
-        msi = Math.max(0.0, msi);
+    public synchronized double analyze(
+            double zSyn,
+            double zIcmp,
+            double zAvgSize,
+            double zTrafficVolume,
+            double zFlows,
+            double zPorts
+    ) {
+        double msi = Math.max(0.0, Math.max(zSyn, zIcmp));
         double pvar = Math.max(0.0, zPorts);
         double size = Math.abs(zAvgSize);
         double volume = Math.max(0.0, zTrafficVolume);
